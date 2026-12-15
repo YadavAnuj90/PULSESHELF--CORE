@@ -1,0 +1,30 @@
+const { MongoMemoryReplSet } = require("mongodb-memory-server-core");
+const { spawn } = require("node:child_process");
+async function test() {
+  const server = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  try {
+    const child = spawn(
+      process.execPath,
+      [
+        require.resolve("jest/bin/jest"),
+        "--runInBand",
+        "financial-core",
+        "integration-automation",
+        "investigation","claims-desk","finance-desk","margins","supply","market-intelligence","action-centre","enterprise",
+      ],
+      {
+        stdio: "inherit",
+        env: { ...process.env, PS_TEST_REPLICA: server.getUri("financial_core_test") },
+      },
+    );
+    process.exitCode = await new Promise((resolve, reject) =>
+      child.once("error", reject).once("exit", (code) => resolve(code ?? 1)),
+    );
+  } finally {
+    await server.stop();
+  }
+}
+test().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

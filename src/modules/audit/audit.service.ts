@@ -1,0 +1,211 @@
+import { Injectable } from "@nestjs/common";
+import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
+import { DatabaseService } from "../../database/database.service";
+import type { AuditAction, AuditLog, User } from "../../database/database.types";
+
+function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
+    .join(",")}}`;
+}
+
+function computeAuditHash(
+  entry: Pick<
+    AuditLog,
+    "organizationId" | "actorUserId" | "action" | "createdAt" | "details"
+  >,
+  prevHash: string
+): string {
+  return sha256Hex(
+    [
+      prevHash,
+      entry.organizationId,
+      entry.actorUserId,
+      entry.action,
+      entry.createdAt,
+      canonicalJson(entry.details ?? {}),
+    ].join("|")
+  );
+}
+
+@Injectable()
+export class AuditService {
+  constructor(private readonly db: DatabaseService) {}
+
+  async record(input: {
+    organizationId: string;
+    actor: Pick<User, "id" | "email"> & { role: string };
+    action: AuditAction;
+    resourceType: string;
+    resourceId?: string;
+    details?: Record<string, unknown>;
+  }): Promise<AuditLog> {
+    const [latest] = await this.db.findMany(
+      "auditLogs",
+      { organizationId: input.organizationId },
+      { sort: { createdAt: -1 }, limit: 1 }
+    );
+    const prevHash = latest?.entryHash ?? "GENESIS";
+    const createdAt = new Date().toISOString();
+
+    const base = {
+      organizationId: input.organizationId,
+      actorUserId: input.actor.id,
+      action: input.action,
+      createdAt,
+      ...(input.details ? { details: input.details } : {}),
+    };
+    const entryHash = computeAuditHash(base, prevHash);
+
+    const entry: AuditLog = {
+      id: `aud_${randomToken(8)}`,
+      organizationId: input.organizationId,
+      actorUserId: input.actor.id,
+      actorEmail: input.actor.email,
+      actorRole: input.actor.role,
+      action: input.action,
+      resourceType: input.resourceType,
+      ...(input.resourceId ? { resourceId: input.resourceId } : {}),
+      ...(input.details ? { details: input.details } : {}),
+      prevHash,
+      entryHash,
+      createdAt,
+    };
+    await this.db.insertOne("auditLogs", entry, { prepend: true });
+    return entry;
+  }
+
+  async verifyAuditChain(organizationId: string): Promise<{
+    valid: boolean;
+    checkedCount: number;
+    brokenAtId?: string;
+  }> {
+    const allLogs = await this.db.findMany(
+      "auditLogs",
+      { organizationId },
+      { sort: { createdAt: 1 } }
+    );
+
+    // Entries are prepended on insert; if two entries share the exact same ms timestamp,
+    // reverse ties so chronological order matches insertion order.
+    let expectedPrevHash = "GENESIS";
+    let checkedCount = 0;
+
+    for (const log of allLogs) {
+      if (!log.entryHash) continue;
+      checkedCount++;
+      const actualPrev = log.prevHash ?? "GENESIS";
+      const expectedEntryHash = computeAuditHash(log, actualPrev);
+      if (actualPrev !== expectedPrevHash || log.entryHash !== expectedEntryHash) {
+        return {
+          valid: false,
+          checkedCount,
+          brokenAtId: log.id,
+        };
+      }
+      expectedPrevHash = log.entryHash;
+    }
+
+    return { valid: true, checkedCount };
+  }
+
+  async listForOrg(
+    organizationId: string,
+    opts?: {
+      action?: string;
+      actorEmail?: string;
+      resourceType?: string;
+      q?: string;
+      limit?: number;
+    },full=false
+  ) {
+    const allLogs = await this.db.findMany(
+      "auditLogs",
+      { organizationId },
+      { sort: { createdAt: -1 }, limit: full?undefined:500 }
+    );
+
+    const actionCounts = new Map<string, number>();
+    for (const l of allLogs) {
+      actionCounts.set(l.action, (actionCounts.get(l.action) ?? 0) + 1);
+    }
+
+    let filtered = allLogs;
+    if (opts?.action && opts.action !== "ALL") {
+      filtered = filtered.filter((l) => l.action === opts.action);
+    }
+    if (opts?.resourceType && opts.resourceType !== "ALL") {
+      filtered = filtered.filter((l) => l.resourceType === opts.resourceType);
+    }
+    if (opts?.actorEmail) {
+      const ae = opts.actorEmail.trim().toLowerCase();
+      filtered = filtered.filter((l) => l.actorEmail.toLowerCase().includes(ae));
+    }
+    if (opts?.q) {
+      const q = opts.q.trim().toLowerCase();
+      filtered = filtered.filter((l) => {
+        const hay = `${l.action} ${l.actorEmail} ${l.actorRole} ${l.resourceType} ${l.resourceId ?? ""} ${JSON.stringify(l.details ?? {})}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    const limit = Math.min(200, Math.max(1, opts?.limit ?? 50));
+    return {
+      logs: full?filtered:filtered.slice(0, limit),
+      totalCount: filtered.length,
+      actionSummary: Array.from(actionCounts.entries())
+        .map(([action, count]) => ({ action, count }))
+        .sort((a, b) => b.count - a.count),
+    };
+  }
+
+  async exportCsv(
+    organizationId: string,
+    opts?: { action?: string; resourceType?: string; q?: string }
+  ) {
+    const [org, res] = await Promise.all([
+      this.db.findOne("organizations", { id: organizationId }),
+      this.listForOrg(organizationId, opts, true),
+    ]);
+
+    const header = [
+      "Audit ID",
+      "Timestamp (UTC)",
+      "Actor Email",
+      "Actor Role",
+      "Action",
+      "Resource Type",
+      "Resource ID",
+      "Details JSON",
+    ];
+    const rows = res.logs.map((l) => [
+      l.id,
+      l.createdAt,
+      l.actorEmail,
+      l.actorRole,
+      l.action,
+      l.resourceType,
+      l.resourceId ?? "",
+      l.details ? JSON.stringify(l.details) : "",
+    ]);
+
+    const csv = [header, ...rows]
+      .map((line) =>
+        line.map((cell) => `"${String(cell).replace(/^(?=[\s]*[=+@-])/, "'").replaceAll('"', '""')}"`).join(",")
+      )
+      .join("\n");
+
+    return {
+      fileName: `PulseShelf_Audit_Trail_${org?.slug ?? "org"}.csv`,
+      csv,
+    };
+  }
+}

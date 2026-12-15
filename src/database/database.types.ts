@@ -1,0 +1,870 @@
+export type UserRole = "brand" | "ca" | "agency" | "ops" | "agency_buyer";
+export type EffectiveRole = "founder" | "ca" | "ops" | "agency";
+export type WorkspaceMode = "LIVE" | "SANDBOX";
+export type SupplyModel = "OUTRIGHT" | "SOR";
+export type GstSlab = 0 | 5 | 12 | 18 | 28;
+export type QCommPlatform = "Blinkit" | "Zepto" | "Instamart" | "Minutes" | "BigBasket";
+export type DisputeStatus =
+  | "OPEN"
+  | "DISPUTE_READY"
+  | "DISPUTE_SUBMITTED"
+  | "CLAIMS_SUSPENSE"
+  | "PARTIAL_RECOVERED"
+  | "RECOVERED"
+  | "AUTO_WRITTEN_OFF";
+
+export interface ToleranceRules {
+  minClaimInr: number;
+  roundingTolerancePct: number;
+  autoWriteOffWithinTolerance: boolean;
+}
+
+export type AuditAction =
+ | "ACCESS_CHANGED" | "SUPPORT_CHANGED" | "SESSION_CHANGED" | "PAYMENT_FAILED"
+  | "AUTH_SIGNUP"
+  | "AUTH_LOGIN"
+  | "PASSWORD_RESET"
+  | "WORKSPACE_CREATED"
+  | "WORKSPACE_SWITCHED"
+  | "WORKSPACE_SETTINGS_UPDATED"
+  | "SANDBOX_LOADED"
+  | "SANDBOX_CLEARED"
+  | "TEAM_INVITE_CREATED"
+  | "TEAM_INVITE_ACCEPTED"
+  | "TEAM_ROLE_UPDATED"
+  | "MEMBER_ROLE_CHANGED"
+  | "MEMBER_REVOKED"
+  | "DPDP_WORKSPACE_PURGED"
+  | "SKU_CREATED"
+  | "SKU_UPDATED"
+  | "SKU_DELETED"
+  | "SKU_BULK_IMPORTED"
+  | "UNMAPPED_SKU_RESOLVED"
+  | "IMPORT_UPLOADED"
+  | "RECONCILIATION_RUN"
+  | "BANK_UTR_MATCHED"
+  | "DISPUTE_STATUS_CHANGED"
+  | "DISPUTE_APPROVED"
+  | "ALLOCATION_LEDGER_APPENDED"
+  | "DISPUTE_ESCALATED"
+  | "TALLY_CSV_EXPORTED"
+  | "TALLY_XML_EXPORTED"
+  | "RECOVERY_VOUCHER_EXPORTED"
+  | "EVIDENCE_DOWNLOADED"
+  | "EVIDENCE_ATTACHED"
+  | "INBOX_SYNCED"
+  | "PINCODE_POLLED"
+  | "AD_GUARDRAIL_EVALUATED"
+  | "AD_GUARDRAIL_EXECUTED"
+  | "BANK_STATEMENT_IMPORTED"
+  | "CN_LIFECYCLE_UPDATED"
+  | "VAULT_FILE_ACCESSED"
+  | "INBOUND_EMAIL_INGESTED"
+  | "RATE_CARD_CREATED"
+  | "RATE_CARD_UPDATED"
+  | "RATE_CARD_DELETED"
+  | "BILLING_CHECKOUT_CREATED"
+  | "BILLING_SUBSCRIBED"
+  | "BRIEF_DISPATCHED"
+  | "INVENTORY_BATCH_SAVED"
+  | "DARK_STORE_SYNCED"
+  | "ASN_MANIFEST_EXPORTED"
+  | "AD_WASTE_ALERTED"
+  | "STATUTORY_FILING_UPLOADED"
+  | "TAX_WORKING_PAPER_EXPORTED"
+  | "BOARD_PNL_PDF_EXPORTED"
+  | "DISPUTE_CLAIM_DISPATCHED"
+  | "DISPUTE_SLA_NUDGES_RUN"
+  | "DISPUTE_BULK_UPDATED"
+  | "REPLENISHMENT_PICKLIST_EXPORTED"
+  | "RATE_CARD_DRIFT_AUDITED"
+  | "WHAT_IF_SIMULATED"
+  | "ERP_CONNECTOR_SAVED"
+  | "ERP_CONNECTOR_TESTED"
+  | "TAX_AUDIT_WORKBOOK_XLSX_EXPORTED"
+  | "TAX_PERIOD_LOCKED"
+  | "TAX_PERIOD_UNLOCKED"
+  | "ERP_VOUCHER_PUSHED"
+  | "OMS_CATALOG_SYNCED"
+  | "PORTFOLIO_CLIENT_PDF_EXPORTED"
+  | "DOCK_QC_VERIFIED"
+  | "PROMO_EVENT_SAVED"
+  | "WORKSPACE_DATA_EXPORTED"
+  | "WORKSPACE_PURGED";
+
+export interface RateCard {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  categoryOrSku: string;
+  commissionPct: number;
+  handlingFeePerUnitInr: number;
+  creditDays: number;
+  fillRateSlaPct: number;
+  dispatchSlaHours: number;
+  disputeWindowDays: number;
+  damageExpiryCapPct: number;
+  minShelfLifePct?: number;
+  brandStateGstin?: string;
+  platformStateGstin?: string;
+  effectiveFrom: string;
+  effectiveTo?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLog {
+  id: string;
+  organizationId: string;
+  actorUserId: string;
+  actorEmail: string;
+  actorRole: string;
+  action: AuditAction;
+  resourceType: string;
+  resourceId?: string;
+  details?: Record<string, unknown>;
+  prevHash?: string;
+  entryHash?: string;
+  createdAt: string;
+}
+
+export interface OrgMember {
+  userId: string;
+  name: string;
+  email: string;
+  role: "founder" | "ca" | "ops" | "agency_buyer";
+  joinedAt: string;
+}
+
+export interface TallyLedgerConfig {
+  salesPrefix: string;
+  commissionLedger: string;
+  adSpendLedger: string;
+  inputGstLedger: string;
+  sec52TcsLedger: string;
+  tds194OLedger: string;
+  claimsSuspenseLedger: string;
+  bankClearingLedger: string;
+}
+
+export interface Organization {
+  accessRules?: Array<{userId:string;department:string;profile:string;read:string[];write:string[];approve:boolean}>
+  supportDays?: number
+  paidUntil?: string
+
+  id: string;
+  name: string;
+  slug: string;
+  ingestEmail: string;
+  ownerUserId: string;
+  memberIds: string[];
+  members?: OrgMember[];
+  channels: QCommPlatform[];
+  plan: "pilot" | "growth" | "scale" | "partner";
+  workspaceMode?: WorkspaceMode;
+  gstin?: string;
+  tallyLedgers?: TallyLedgerConfig;
+  toleranceRules?: ToleranceRules;
+  cogsHiddenForAgency?: boolean;
+  whatsappNumber?: string;
+  mondayBriefEnabled?: boolean;
+  lockedTaxPeriods?: TaxPeriodLockRecord[];
+  processedWebhookEventIds?: string[];
+  lastWebhookEventCreatedAt?: number;
+  createdAt: string;
+}
+
+export interface TaxPeriodLockRecord {
+  taxPeriod: string;
+  status: "LOCKED" | "UNLOCKED";
+  lockedByUserId?: string;
+  lockedByEmail?: string;
+  lockedAt?: string;
+  unlockedByUserId?: string;
+  unlockedByEmail?: string;
+  unlockedAt?: string;
+  unlockReason?: string;
+}
+
+export interface User {
+  revoked?:{hash:string;exp:number}[]
+  ssoNonce?:string
+  factor?: string
+  pendingFactor?: string
+  factorStep?: number
+  factorUntil?: number
+  recovery?: string[]
+
+  oauthChallenge?: string;
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  passwordHash: string;
+  activeOrganizationId: string;
+  tokenVersion?: number;
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface PasswordResetToken {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  usedAt?: string;
+  createdAt: string;
+}
+
+export interface PlatformSkuMapping {
+  platform: QCommPlatform;
+  platformSkuId: string;
+  platformTitle?: string;
+}
+
+export interface SkuMaster {
+  id: string;
+  organizationId: string;
+  internalSku: string;
+  title: string;
+  mrp: number;
+  baseCogs: number;
+  hsnCode: string;
+  gstSlab: GstSlab;
+  shelfLifeDays: number;
+  supplyModel: SupplyModel;
+  ean13Barcode?: string;
+  fssaiLicense?: string;
+  unitsPerCarton?: number;
+  platformMappings: PlatformSkuMapping[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnmappedPlatformItem {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  platformSkuId: string;
+  platformTitle: string;
+  seenInBatchId: string;
+  status: "PENDING" | "RESOLVED";
+  resolvedSkuId?: string;
+  createdAt: string;
+}
+
+export interface ImportBatch {
+  sourceHashes?: string[];
+  id: string;
+  batchId: string;
+  organizationId: string;
+  platform: QCommPlatform | "SKU_MASTER";
+  docType?:
+    | "PO"
+    | "GRN"
+    | "DEBIT_NOTE"
+    | "CREDIT_NOTE"
+    | "PAYOUT"
+    | "BANK_UTR"
+    | "SOR_STOCK"
+    | "SKU_MASTER";
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  storageKey: string;
+  storageDriver: "local" | "s3";
+  parserVersion: string;
+  status: "QUEUED" | "PROCESSING" | "COMPLETED" | "FAILED";
+  rowCount: number;
+  skippedDuplicateRows?: number;
+  selectedSheet?: string;
+  sheetNames?: string[];
+  columnMappingUsed?: Record<string, string>;
+  errorMessage?: string;
+  errorCategory?: "TERMINAL" | "RETRYABLE";
+  failureReason?: string;
+  uploadedByUserId: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface ColumnMappingTemplate {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  docType: string;
+  mapping: Record<string, string>;
+  updatedAt: string;
+}
+
+export interface PoRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  internalSku: string;
+  skuTitle: string;
+  supplyModel: SupplyModel;
+  poQty: number;
+  unitLandingPriceInr: number;
+  fillRatePenaltyPct: number;
+  expiryDaysLeft: number;
+  creditDays: number;
+  status: "OPEN" | "PARTIAL" | "FULFILLED";
+  createdAt: string;
+}
+
+export interface GrnRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  internalSku: string;
+  grnDate: string;
+  invoicedQty: number;
+  grnAcceptedQty: number;
+  grnRejectedQty: number;
+  createdAt: string;
+}
+
+export interface DebitNoteRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  debitNoteNumber: string;
+  internalSku: string;
+  reason: "RTV" | "SHORT_RECEIPT" | "EXPIRY" | "MARGIN_DIFF";
+  qtyDeducted: number;
+  amountInr: number;
+  createdAt: string;
+}
+
+export interface CreditNoteRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  creditNoteNumber: string;
+  linkedDebitNoteNumber?: string;
+  internalSku: string;
+  amountInr: number;
+  issueDate: string;
+  createdAt: string;
+}
+
+export interface BankSettlementRecord {
+ recoveryClaimId?:string;
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  utrNumber: string;
+  settlementDate: string;
+  bankCreditInr: number;
+  expectedSettlementInr?: number;
+  matchedPoNumbers: string[];
+  discrepancyInr: number;
+  status: "MATCHED" | "SHORT_SETTLED" | "UNMATCHED";
+  createdAt: string;
+}
+
+export interface PayoutRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  internalSku: string;
+  grossSalesInr: number;
+  commissionInr: number;
+  adSpendInr: number;
+  netPaidInr: number;
+  expectedNetInr: number;
+  payoutDate: string;
+  createdAt: string;
+}
+
+export interface SorStockRecord {
+  id: string;
+  organizationId: string;
+  batchId: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  internalSku: string;
+  openingStock: number;
+  grnIn: number;
+  soldUnits: number;
+  rtvUnits: number;
+  reportedClosingStock: number;
+  unitValueInr: number;
+  createdAt: string;
+}
+
+export interface InventoryBatchRecord {
+  id: string;
+  organizationId: string;
+  internalSku: string;
+  batchNumber: string;
+  warehouseLocation: string;
+  manufacturedDate: string;
+  expiryDate: string;
+  qtyAvailable: number;
+  cartonCount: number;
+  mrpInr?: number;
+  ean13Verified?: boolean;
+  fssaiPrinted?: boolean;
+  mrpStickerVerified?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DarkStoreStockRecord {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  city: string;
+  darkStoreCode: string;
+  internalSku: string;
+  skuTitle?: string;
+  onHandUnits: number;
+  dailyRunRate: number;
+  safetyStockDays: number;
+  dailyAdSpendInr: number;
+  lastSyncedAt: string;
+  observationSource?:string;
+  createdAt: string;
+}
+
+export interface StatutoryFilingRecord {
+  id: string;
+  organizationId: string;
+  filingType: "GSTR_2B" | "GSTR_8" | "FORM_26AS";
+  platform: QCommPlatform;
+  period: string;
+  counterpartyGstin?: string;
+  documentRef?: string;
+  taxableBaseInr: number;
+  igstCreditInr: number;
+  cgstCreditInr: number;
+  sgstCreditInr: number;
+  totalTaxCreditInr: number;
+  igstCreditPaisa?: number;
+  cgstCreditPaisa?: number;
+  sgstCreditPaisa?: number;
+  totalTaxCreditPaisa?: number;
+  invoiceKey?: string;
+  duplicateItcBlocked?: boolean;
+  duplicateOfPeriod?: string;
+  createdAt: string;
+}
+
+export interface FinancialSnapshot {
+  revision: number;
+  at: string;
+  actor: string;
+  reason: string;
+  status: DisputeStatus;
+  amountPaisa: number;
+  recoveredPaisa: number;
+  writtenOffPaisa: number;
+  outstandingPaisa: number;
+  expectedPaisa: number;
+  actualPaisa: number;
+  source: string;
+  issue: string;
+  inactive: boolean;
+}
+export interface ReconciliationItem {
+ workflow?:import("../modules/reconciliation/claims").Workflow;
+  revision?: number;
+  history?: FinancialSnapshot[];
+  inactive?: boolean;
+  caseKey?: string;
+  sourceBatches?: string[];
+  reviewReason?: string;
+
+  id: string;
+  organizationId: string;
+  batchId: string;
+  sourceRowNumber: number;
+  platform: QCommPlatform;
+  poNumber: string;
+  debitNoteNumber?: string;
+  sku: string;
+  internalSku: string;
+  model: SupplyModel;
+  issueType: string;
+  poQty: number;
+  invoicedQty: number;
+  grnAcceptedQty: number;
+  soldUnits?: number;
+  closingStock?: number;
+  expectedPayoutInr: number;
+  actualPayoutInr: number;
+  amountInr: number;
+  deadlineHours: number;
+  parserVersion: string;
+  lineItemHash?: string;
+  status: DisputeStatus;
+  docDate?: string;
+  slaExpiresAt?: string;
+  creditNoteNumbers?: string[];
+  portalTicketId?: string;
+  claimTicketId?: string;
+  kamEmail?: string;
+  submittedAt?: string;
+  submittedByUserId?: string;
+  approvedByUserId?: string;
+  approvedByEmail?: string;
+  approvedAt?: string;
+  makerCheckerStatus?: "PENDING_APPROVAL" | "APPROVED";
+  allocationLedger?: AllocationLedgerEntry[];
+  lastEscalatedAt?: string;
+  nudgeCount?: number;
+  recoveredAmountInr?: number;
+  recoveryUtrNumber?: string;
+  cnLifecycleStage?: "DN_RAISED" | "DISPUTE_WON" | "CN_PROMISED" | "CN_ISSUED" | "TIED_GSTR2B";
+  cnReferenceNumber?: string;
+  cnExpectedDate?: string;
+  evidenceAttachments?: ClaimEvidenceAttachment[];
+  notes?: Array<{ at: string; actorEmail: string; text: string }>;
+  createdAt: string;
+}
+
+export interface AllocationLedgerEntry {
+  id: string;
+  entryType:
+    | "CREDIT_NOTE"
+    | "BANK_UTR"
+    | "PARTIAL_SETTLEMENT"
+    | "WRITE_OFF"
+    | "REVERSAL"
+    | "ADJUSTMENT";
+  reverses?: string;
+  writeOff?: boolean;
+  referenceNumber: string;
+  amountPaisa: number;
+  idempotencyKey?: string;
+  recordedByUserId: string;
+  recordedByEmail: string;
+  recordedAt: string;
+  note?: string;
+}
+
+export interface ClaimEvidenceAttachment {
+  id: string;
+  kind: "POD_SCAN" | "QC_PHOTO" | "PACKING_VIDEO";
+  label: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  storageKey?: string;
+  storageDriver?: "local" | "s3";
+  videoUrl?: string;
+  uploadedByEmail: string;
+  uploadedAt: string;
+}
+
+export interface TeamInvite {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  email: string;
+  role: "founder" | "ca" | "ops" | "agency_buyer";
+  token: string;
+  invitedByUserId: string;
+  status: "PENDING" | "ACCEPTED" | "REVOKED";
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface BriefLog {
+  id: string;
+  organizationId: string;
+  channel: "whatsapp" | "email";
+  recipient: string;
+  messageText: string;
+  status: "SENT_SIMULATED" | "SENT_CLOUD_API" | "SENT_EMAIL" | "FAILED";
+  externalMessageId?: string;
+  errorMessage?: string;
+  isoWeek?: string;
+  sentAt: string;
+}
+
+export interface SubscriptionInvoice {
+  id: string;
+  organizationId: string;
+  plan: "growth" | "scale" | "partner";
+  billingCycle: "monthly" | "annual";
+  baseAmountInr: number;
+  gstAmountInr: number;
+  totalAmountInr: number;
+  gstin?: string;
+  razorpayOrderId: string;
+  razorpayPaymentId?: string;
+  invoiceNumber: string;
+  status: "PAID" | "PENDING" | "FAILED";
+  issuedAt: string;
+  paidAt?: string;
+}
+
+export interface BackgroundJob {
+  id: string;
+  organizationId: string;
+  type: "SKU_CSV_IMPORT" | "PORTAL_RECONCILE" | "BATCH_REPARSE" | "CROSS_BATCH_MATCH";
+  driver: "memory" | "bullmq";
+  status: "QUEUED" | "PROCESSING" | "COMPLETED" | "FAILED";
+  attempts?: number;
+  maxAttempts?: number;
+  deadLettered?: boolean;
+  dedupeKey?: string;
+  errorCategory?: "TERMINAL" | "RETRYABLE";
+  payload: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PilotLead {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  createdAt: string;
+}
+
+export interface ContactMessage {
+  id: string;
+  name: string;
+  email: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface LeakException {
+  id: string;
+  platform: QCommPlatform;
+  poNumber: string;
+  sku: string;
+  model: SupplyModel;
+  issueType: string;
+  amountInr: number;
+  deadlineHours: number;
+  parserVersion: string;
+  lineItemHash?: string;
+  status: DisputeStatus;
+}
+
+export interface LeakageScan {
+  id: string;
+  batchId: string;
+  organizationId: string | null;
+  fileName: string;
+  sha256: string;
+  platformFilter: string;
+  totalRecoverableInr: number;
+  exceptions: LeakException[];
+  createdAt: string;
+}
+
+export type ErpProvider =
+  | "ZOHO_BOOKS"
+  | "TALLY_PRIME"
+  | "UNICOMMERCE"
+  | "SHOPIFY"
+  | "GMAIL_INBOX"
+  | "OUTLOOK_INBOX"
+  | "EASYECOM"
+  | "ERPNEXT"
+  | "ODOO"
+  | "SAP"
+  | "BLINKIT"
+  | "ZEPTO"
+  | "INSTAMART"
+  | "MINUTES"
+  | "BIGBASKET";
+
+export interface ErpConnectionRecord {
+  autoSync?: boolean;
+  syncOwner?: string;
+  nextSyncAt?: string;
+  lockUntil?: string;
+  runId?: string;
+  lastError?: string;
+  lastAttemptAt?: string;
+  failures?: number;
+  retryFrom?: string;
+  cursorAt?: string;
+  expectedReports?: string[];
+
+  id: string;
+  organizationId: string;
+  provider: ErpProvider;
+  label: string;
+  endpointUrl?: string;
+  externalOrgId?: string;
+  senderFilters?: string[];
+  syncIntervalMinutes?: number;
+  maskedSecret: string;
+  encryptedConfig: string;
+  status: "CONNECTED" | "DISCONNECTED";
+  lastSyncedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PinCodeMonitorRecord {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  city: string;
+  pinCode: string;
+  darkStoreCode: string;
+  internalSku: string;
+  skuTitle?: string;
+  dailyRunRate: number;
+  safetyStockDays: number;
+  dailyAdSpendInr: number;
+  enabled: boolean;
+  lastStatus?: "IN_STOCK" | "LOW_STOCK" | "OOS";
+  lastOnHandEstimate?: number;
+  lastEtaMinutes?: number;
+  lastCheckedAt?: string;
+  observationSource?: string;
+  createdAt: string;
+}
+
+export interface AdGuardrailRuleRecord {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  internalSku: string;
+  campaignName: string;
+  minDohThreshold: number;
+  maxAcosPct: number;
+  autoPauseOnOos: boolean;
+  dailyBudgetInr: number;
+  webhookUrl?: string;
+  enabled: boolean;
+  status: "ACTIVE" | "PAUSED_BY_GUARDRAIL" | "PAUSE_RECOMMENDED";
+  lastReason?: string;
+  lastTriggeredAt?: string;
+  totalSavedInr: number;
+  createdAt: string;
+}
+
+export interface AdExecutionLogRecord {
+  id: string;
+  organizationId: string;
+  ruleId: string;
+  platform: QCommPlatform;
+  internalSku: string;
+  campaignName: string;
+  action: "PAUSE" | "RESUME";
+  reason: string;
+  estimatedDailySavingsInr: number;
+  driver: "WEBHOOK_LIVE" | "BULK_SHEET_READY";
+  createdAt: string;
+}
+
+export interface PromoEventRecord {
+  id: string;
+  organizationId: string;
+  platform: QCommPlatform;
+  eventName: string;
+  internalSku: string;
+  startDate: string;
+  endDate: string;
+  baselineDailyUnits: number;
+  eventDailyUnits: number;
+  regularSellingPriceInr: number;
+  promoSellingPriceInr: number;
+  platformFundingPct: number;
+  additionalAdSpendInr: number;
+  status: "ACTIVE" | "COMPLETED" | "PAUSED";
+  createdAt: string;
+}
+
+export interface ErpSyncLogRecord {
+  id: string;
+  organizationId: string;
+  connectionId: string;
+  provider: ErpProvider;
+  syncType: "VOUCHER_PUSH" | "RECOVERY_PUSH" | "CATALOG_PULL" | "INBOX_PULL" | "REPORT_PULL";
+  recordsAffected: number;
+  status: "PUSHED_LIVE" | "PUSHED_SIMULATED" | "FAILED" | "PENDING";
+  externalRef?: string;
+  payloadSummary?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface InvestigationEvent {
+  id: string;
+  organizationId: string;
+  actor: string;
+  authorId: string;
+  createdAt: string;
+  sequence: number;
+  payload: import("../modules/reconciliation/intelligence").EventData;
+}
+export interface DatabaseSchema {
+  tickets: import("../modules/auth/enterprise.controller").Ticket[];
+  actionEvents: import("../modules/reconciliation/action-centre").ActionEvent[];
+  marketEvents: import("../modules/profitability/market").MarketEvent[];
+  supplyEvents: import("../modules/simulator/supply").SupplyEvent[];
+  marginEvents: import("../modules/profitability/margins").MarginEvent[];
+  financeEvents: import("../modules/tax/finance").BookEvent[];
+  investigations: InvestigationEvent[];
+  users: User[];
+  organizations: Organization[];
+  resetTokens: PasswordResetToken[];
+  skus: SkuMaster[];
+  rateCards: RateCard[];
+  unmappedItems: UnmappedPlatformItem[];
+  importBatches: ImportBatch[];
+  columnMappings: ColumnMappingTemplate[];
+  poRecords: PoRecord[];
+  grnRecords: GrnRecord[];
+  debitNotes: DebitNoteRecord[];
+  creditNotes: CreditNoteRecord[];
+  payoutRecords: PayoutRecord[];
+  bankSettlements: BankSettlementRecord[];
+  sorSnapshots: SorStockRecord[];
+  inventoryBatches: InventoryBatchRecord[];
+  darkStoreStocks: DarkStoreStockRecord[];
+  pinCodeMonitors: PinCodeMonitorRecord[];
+  adGuardrailRules: AdGuardrailRuleRecord[];
+  adExecutionLogs: AdExecutionLogRecord[];
+  statutoryFilings: StatutoryFilingRecord[];
+  erpConnections: ErpConnectionRecord[];
+  erpSyncLogs: ErpSyncLogRecord[];
+  promoEvents: PromoEventRecord[];
+  reconciliations: ReconciliationItem[];
+  teamInvites: TeamInvite[];
+  briefLogs: BriefLog[];
+  subscriptionInvoices: SubscriptionInvoice[];
+  jobs: BackgroundJob[];
+  pilotLeads: PilotLead[];
+  contactMessages: ContactMessage[];
+  scans: LeakageScan[];
+  auditLogs: AuditLog[];
+}
+
+export interface SessionPayload {
+  jti?:string
+  sub: string;
+  email: string;
+  role: UserRole;
+  orgId: string;
+  tokenVersion?: number;
+  iat: number;
+  exp: number;
+}

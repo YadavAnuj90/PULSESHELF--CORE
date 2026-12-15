@@ -1,0 +1,90 @@
+import { Body, Controller, Get, Post, UseGuards, ConflictException } from "@nestjs/common";
+import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
+import { z } from "zod";
+import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import { CurrentUser } from "../../common/decorators/current-user.decorator";
+import { Roles } from "../../common/decorators/roles.decorator";
+import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
+import { RolesGuard } from "../../common/guards/roles.guard";
+import { resolveEffectiveRole } from "../../common/utils/rbac.util";
+import type { User } from "../../database/database.types";
+import { DatabaseService } from "../../database/database.service";
+import { check } from "../tax/finance";
+import { action, change, report, revision, type Data } from "./supply";
+const SupplyWriteSchema = z.object({ revision: z.string(), action }).strict();
+
+@ApiTags("Supply & Simulator")
+@ApiAuthSecurity()
+@Controller("supply")
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles("founder", "ca", "ops")
+export class SupplyController {
+  constructor(private readonly db: DatabaseService) {}
+  private async read(u: User) {
+    const f = { organizationId: u.activeOrganizationId };
+    const org = await this.db.findOne("organizations", { id: f.organizationId });
+    check(org && org.workspaceMode !== "SANDBOX", "Supply desk requires a live workspace");
+    const role = resolveEffectiveRole(u, org);
+    const d: Data = {
+      supplyEvents: await this.db.findMany("supplyEvents", f, { sort: { sequence: 1 } }),
+      inventoryBatches: await this.db.findMany("inventoryBatches", f),
+      poRecords: await this.db.findMany("poRecords", f),
+      grnRecords: await this.db.findMany("grnRecords", f),
+      skus: await this.db.findMany("skus", f),
+      rateCards: await this.db.findMany("rateCards", f),
+      reconciliations: await this.db.findMany("reconciliations", f),
+      payoutRecords: await this.db.findMany("payoutRecords", f),
+      financeEvents: await this.db.findMany("financeEvents", f, { sort: { sequence: 1 } }),
+    };
+    check(
+      d.supplyEvents.every((e, i) => e.sequence === i + 1),
+      "Missing supply journal entry",
+    );
+    return { d, role };
+  }
+  @Get()
+  @ApiOperation({ summary: "Load supply desk PO/ASN/FEFO/DRR report (costs masked for ops/agency_buyer)" })
+  @ApiOkResponse({ description: "Live supply desk state." })
+  async view(@CurrentUser() u: User) {
+    return this.db.runTransaction(async () => {
+      const { d, role } = await this.read(u);
+      return report(d, role === "founder" || role === "ca");
+    });
+  }
+  @Post()
+  @ApiOperation({ summary: "Execute optimistic-locked supply command (accept/reserve/inspect/dispatch/receive/rtv/recall/plan)" })
+  @ApiZodBody(SupplyWriteSchema)
+  @ApiOkResponse({ description: "Supply event persisted and FEFO lot quantities updated." })
+  @ApiValidationError()
+  async write(@CurrentUser() u: User, @Body() body: unknown) {
+    const parsed = SupplyWriteSchema.safeParse(body);
+    if (!parsed.success)
+      check(
+        false,
+        "Check " + parsed.error.issues[0].path.join(".") + " · " + parsed.error.issues[0].message,
+      );
+    return this.db.runTransaction(async () => {
+      const organizationId = u.activeOrganizationId;
+      await this.db.lockFinance(organizationId);
+      const { d, role } = await this.read(u);
+      if (parsed.data.revision !== revision(d))
+        throw new ConflictException("Workspace changed. Reload before submitting.");
+      const { event, bins } = change(d, parsed.data.action, u, role);
+      for (const id of new Set(event.payload.changes.map((x) => x.after.lot))) {
+        const lot = d.inventoryBatches.find((x) => x.id === id)!;
+        const qtyAvailable = [...bins.values()]
+          .filter((b) => b.lot === id)
+          .reduce((n, b) => n + b.free, 0);
+        check(Number.isSafeInteger(qtyAvailable), "Invalid stock total");
+        const ok = await this.db.updateOne(
+          "inventoryBatches",
+          { id, organizationId, qtyAvailable: lot.qtyAvailable },
+          { qtyAvailable, updatedAt: event.createdAt },
+        );
+        if (!ok) throw new ConflictException("Stock changed");
+      }
+      await this.db.insertOne("supplyEvents", event);
+      return { id: event.id, asn: event.payload.delivery?.asn };
+    });
+  }
+}

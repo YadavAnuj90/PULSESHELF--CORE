@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "declaration": true,
+    "removeComments": true,
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "target": "ES2022",
+    "sourceMap": true,
+    "outDir": "./dist",
+    "baseUrl": "./",
+    "incremental": true,
+    "skipLibCheck": true,
+    "types": ["node", "jest", "multer"],
+    "strict": true,
+    "forceConsistentCasingInFileNames": true,
+    "noImplicitAny": true,
+    "strictBindCallApply": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src/main.ts", "src/worker.ts", "src/app.module.ts", "src/app.setup.ts", "src/config/**/*", "src/common/**/*", "src/database/**/*", "src/modules/**/*"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "src/server.ts",
+    "src/config.ts",
+    "src/crypto.ts",
+    "src/http.ts",
+    "src/store.ts",
+    "src/types.ts",
+    "src/middleware",
+    "src/routes"
+  ]
+}

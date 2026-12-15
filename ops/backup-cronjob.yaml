@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pulseshelf-mongo-snapshot
+spec:
+  schedule: "15 1 * * *"
+  timeZone: Asia/Kolkata
+  concurrencyPolicy: Forbid
+  suspend: true
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 3600
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          containers:
+            - name: snapshot
+              image: registry.example.invalid/pulseshelf:replace-me
+              command: ["node", "scripts/recovery.cjs", "backup"]
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              envFrom:
+                - secretRef:
+                    name: pulseshelf-backup
+              env:
+                - name: BACKUP_DIR
+                  value: /archives
+              volumeMounts:
+                - name: archives
+                  mountPath: /archives
+          volumes:
+            - name: archives
+              persistentVolumeClaim:
+                claimName: pulseshelf-backups

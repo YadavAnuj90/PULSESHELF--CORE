@@ -1,0 +1,149 @@
+import {
+  type CanActivate,
+  type ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from "@nestjs/common";
+import type { Request } from "express";
+import { ENV } from "../../config/env.config";
+import { DatabaseService } from "../../database/database.service";
+import type {
+  EffectiveRole,
+  Organization,
+  SessionPayload,
+  User,
+} from "../../database/database.types";
+import { sha256Hex, verifyJwt } from "../utils/crypto.util";
+import { canRoleViewCogs, resolveEffectiveRole } from "../utils/rbac.util";
+
+export interface AuthenticatedRequest extends Request {
+  user?: User;
+  session?: SessionPayload;
+  organization?: Organization;
+  effectiveRole?: EffectiveRole;
+  canViewCogs?: boolean;
+}
+
+export function extractToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith("Bearer ")) {
+    const bearer = auth.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookieToken = (req.cookies as Record<string, string> | undefined)?.[ENV.cookieName];
+  return cookieToken ?? null;
+}
+
+@Injectable()
+export class JwtAuthGuard implements CanActivate {
+  constructor(private readonly db: DatabaseService) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const token = extractToken(req);
+    if (!token) {
+      throw new UnauthorizedException("Authentication required. Please log in.");
+    }
+
+    const session = verifyJwt(token);
+    if (!session) {
+      throw new UnauthorizedException("Session expired or invalid.");
+    }
+
+    const user = await this.db.findOne("users", { id: session.sub });
+    if (!user) {
+      throw new UnauthorizedException("User account no longer exists.");
+    }
+
+    const expectedTokenVersion = user.tokenVersion ?? 1;
+    const sessionTokenVersion = session.tokenVersion ?? 1;
+    if (
+      sessionTokenVersion !== expectedTokenVersion ||
+      user.revoked?.some((x) => x.hash === sha256Hex(token))
+    ) {
+      throw new UnauthorizedException("Session has been revoked. Please log in again.");
+    }
+
+    const targetOrgId = user.activeOrganizationId || session.orgId;
+    const org = await this.db.findOne("organizations", { id: targetOrgId });
+    if (
+      !org ||
+      !org.memberIds.includes(user.id) ||
+      (process.env.NODE_ENV === "production" && org.workspaceMode === "SANDBOX")
+    ) {
+      throw new ForbiddenException("Workspace access denied for this organization.");
+    }
+
+    const effectiveRole = resolveEffectiveRole(user, org);
+    const area = Reflect.getMetadata("path", context.getClass()) as string;
+    const route = Reflect.getMetadata("path", context.getHandler()) as string;
+    const access = org.accessRules?.find((rule) => rule.userId === user.id);
+    const exempt =
+      area === "auth" ||
+      (area === "workspace" && route === "switch") ||
+      (area === "enterprise" && route === "account");
+    const writes = !["GET", "HEAD"].includes(req.method);
+    if (access && !exempt) {
+      const key = area === "workspace" ? area + "/" + route : area;
+      if (!access.read.includes(key) || (writes && !access.write.includes(key)))
+        throw new ForbiddenException("This department profile does not allow that operation.");
+      if (
+        writes &&
+        !access.approve &&
+        ["claims", "actions", "finance", "margins", "market", "supply", "investigations"].includes(
+          area,
+        )
+      )
+        throw new ForbiddenException("Reviewer privileges required for changes in this module.");
+    }
+    if (
+      org.paidUntil &&
+      Date.parse(org.paidUntil) < Date.now() &&
+      writes &&
+      !exempt &&
+      !["billing", "enterprise"].includes(area)
+    )
+      throw new ForbiddenException("Subscription ended. Renew in billing to resume changes.");
+    req.session = session;
+    req.user = user;
+    req.organization = org;
+    req.effectiveRole = effectiveRole;
+    req.canViewCogs = canRoleViewCogs(effectiveRole, org);
+    return true;
+  }
+}
+
+@Injectable()
+export class OptionalJwtAuthGuard implements CanActivate {
+  constructor(private readonly db: DatabaseService) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const token = extractToken(req);
+    if (!token) return true;
+
+    const session = verifyJwt(token);
+    if (!session) return true;
+
+    const user = await this.db.findOne("users", { id: session.sub });
+    if (
+      user &&
+      !user.revoked?.some((x) => x.hash === sha256Hex(token)) &&
+      (user.tokenVersion ?? 1) === (session.tokenVersion ?? 1)
+    ) {
+      req.session = session;
+      req.user = user;
+      const org = await this.db.findOne("organizations", {
+        id: user.activeOrganizationId || session.orgId,
+      });
+      if (org && org.memberIds.includes(user.id)) {
+        const effectiveRole = resolveEffectiveRole(user, org);
+        req.organization = org;
+        req.effectiveRole = effectiveRole;
+        req.canViewCogs = canRoleViewCogs(effectiveRole, org);
+      }
+    }
+    return true;
+  }
+}

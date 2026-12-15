@@ -1,0 +1,67 @@
+name: Verify and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [verify, deploy, rollback]
+        default: verify
+      digest:
+        description: Previous image digest for rollback
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - run: npm test -- --silent
+      - run: npm run test:financial-mongo
+      - run: node scripts/recovery.cjs drill
+      - run: node scripts/benchmark.cjs
+
+      - run: docker build -t local-verify .
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation != 'verify'
+    needs: verify
+    environment: production
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish or select immutable image
+        env:
+          OP: ${{ inputs.operation }}
+          DIGEST: ${{ inputs.digest }}
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$OP" == deploy ]]; then
+            docker buildx build --push --metadata-file /tmp/release.json -t "$image:$GITHUB_SHA" .
+            DIGEST=$(jq -r '."containerimage.digest"' /tmp/release.json)
+          fi
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ -n "$DEPLOY_TOKEN" ]]
+          docker manifest inspect "$image@$DIGEST" >/dev/null
+          echo "$image@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          curl --proto '=https' --max-time 90 --fail -sS -H "Authorization: Bearer $DEPLOY_TOKEN" --json "$(jq -nc --arg image "$image@$DIGEST" --arg operation "$OP" '{image:$image,operation:$operation}')" "$DEPLOY_URL" | jq -e '.healthy == true'
