@@ -41,6 +41,10 @@ export class BillingController {
     return this.billingService.getBillingStatus(user);
   }
 
+  @Post("renewal")
+  @ApiOperation({summary:"Authorize, schedule a change or cancel a recurring mandate"})
+  @ApiOkResponse({description:"Provider confirmation or hosted authorization link"})
+  renewal(@CurrentUser() user:User,@Body() raw:unknown){return this.billingService.renew(user,raw)}
   @Post("checkout")
   @ApiOperation({ summary: "Create Razorpay checkout order for Growth, Scale, or Partner plan" })
   @ApiZodBody(SubscribePlanSchema)

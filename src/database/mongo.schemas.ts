@@ -26,7 +26,9 @@ export const OrganizationMongoSchema = new Schema(
     members: { type: [Schema.Types.Mixed], default: undefined },
     channels: { type: [String], default: ["Blinkit", "Zepto"] },
     plan: { type: String, default: "pilot" },
-    financeRevision: Number,accessRules:[Schema.Types.Mixed], supportDays:Number, paidUntil:String, processedWebhookEventIds:[String], lastWebhookEventCreatedAt:Number,
+    auditRevision:Number,
+    financeRevision: Number,accessRules:[Schema.Types.Mixed], supportDays:Number, recurring:Schema.Types.Mixed, paidUntil:String, processedWebhookEventIds:[String], lastWebhookEventCreatedAt:Number,
+    lockedTaxPeriods: [Schema.Types.Mixed],
     workspaceMode: { type: String, enum: ["LIVE", "SANDBOX"], default: "LIVE" },
     gstin: { type: String },
     tallyLedgers: { type: Schema.Types.Mixed },
@@ -335,6 +337,8 @@ export const ReconciliationMongoSchema = new Schema(
 ReconciliationMongoSchema.index({ organizationId: 1, model: 1, status: 1 });
 ReconciliationMongoSchema.index({ organizationId: 1, batchId: 1 });
 ReconciliationMongoSchema.index({organizationId:1,createdAt:-1,id:1});
+ReconciliationMongoSchema.index({organizationId:1,platform:1,status:1,inactive:1});
+ReconciliationMongoSchema.index({organizationId:1,id:1});
 
 ReconciliationMongoSchema.index(
   { organizationId: 1, caseKey: 1 },
@@ -383,7 +387,7 @@ export const SubscriptionInvoiceMongoSchema = new Schema(
     totalAmountInr: { type: Number, required: true },
     gstin: { type: String },
     razorpayOrderId: { type: String, required: true },
-    invoiceNumber: { type: String, required: true },paidAt:String,razorpayPaymentId:String,
+    liveCapture:Boolean,invoiceNumber: { type: String, required: true },paidAt:String,razorpayPaymentId:String,
     status: { type: String, required: true },
     issuedAt: { type: String, required: true },
   },
@@ -595,6 +599,12 @@ export const LeakageScanModel = models.LeakageScan || model("LeakageScan", Leaka
 export const AuditLogModel = models.AuditLog || model("AuditLog", AuditLogMongoSchema);
 export const ErpConnectionMongoSchema = new Schema(
   {
+    layouts:[Schema.Types.Mixed],
+    pendingLayout:Schema.Types.Mixed,
+    lastReportAt:String,
+    receiptCheckAt:String,
+    lastIssue:String,
+    notifyFailures:Boolean,
     autoSync: Boolean,
     syncOwner: String,
     nextSyncAt: String,
@@ -628,6 +638,7 @@ ErpConnectionMongoSchema.index({ organizationId: 1, provider: 1 }, { unique: tru
 
 export const ErpSyncLogMongoSchema = new Schema(
   {
+    verification:Schema.Types.Mixed,
     id: { type: String, required: true, unique: true },
     organizationId: { type: String, required: true, index: true },
     connectionId: { type: String, required: true },
@@ -814,6 +825,36 @@ supplyEventSchema.index({ organizationId: 1, sequence: 1 }, { unique: true });
 export const SupplyEventModel =
   models.SupplyEvent || model("SupplyEvent", supplyEventSchema);
 
+const platformEventSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
+ createdAt:String,actor:String,vault:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+platformEventSchema.index({organizationId:1,sequence:1},{unique:true});
+export const PlatformEventModel=models.PlatformEvent||model("PlatformEvent",platformEventSchema);
+const benchmarkEventSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
+ createdAt:String,actor:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+benchmarkEventSchema.index({organizationId:1,sequence:1},{unique:true});
+export const BenchmarkEventModel=models.BenchmarkEvent||model("BenchmarkEvent",benchmarkEventSchema);
+const commerceEventSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
+ createdAt:String,actor:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+commerceEventSchema.index({organizationId:1,sequence:1},{unique:true});
+export const CommerceEventModel=models.CommerceEvent||model("CommerceEvent",commerceEventSchema);
+const revenueEventSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
+ createdAt:String,actor:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+revenueEventSchema.index({organizationId:1,sequence:1},{unique:true});
+export const RevenueEventModel=models.RevenueEvent||model("RevenueEvent",revenueEventSchema);
+const successEventSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
+ createdAt:String,actor:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+successEventSchema.index({organizationId:1,sequence:1},{unique:true});
+export const SuccessEventModel=models.SuccessEvent||model("SuccessEvent",successEventSchema);
 const marketEventSchema = new Schema(
   {
     id: { type: String, unique: true, required: true },
@@ -849,3 +890,46 @@ export const ActionEventModel =
 const ticketSchema=new Schema({id:{type:String,unique:true},organizationId:String,createdAt:String,updatedAt:String,author:String,subject:String,details:String,owner:String,status:String,comments:[Schema.Types.Mixed]}, {versionKey:false})
 ticketSchema.index({organizationId:1,updatedAt:-1})
 export const TicketModel=models.Ticket||model("Ticket",ticketSchema)
+
+const financialCheckSchema=new Schema({
+ id:{type:String,unique:true},organizationId:{type:String,required:true},start:String,finished:String,
+ status:String,requestedBy:String,token:String,expires:String,output:Schema.Types.Mixed,review:Schema.Types.Mixed
+},{versionKey:false});
+financialCheckSchema.index({organizationId:1,start:-1});
+export const FinancialCheckModel=models.FinancialCheck||model("FinancialCheck",financialCheckSchema);
+
+const aiDecisionSchema = new Schema(
+  {
+    claimRevision:Number,modelVersion:String,
+    id: { type: String, unique: true, required: true },
+    organizationId: { type: String, required: true, index: true },
+    actionType: { type: String, required: true },
+    targetId: { type: String, required: true },
+    platform: String,
+    title: { type: String, required: true },
+    rationale: { type: String, required: true },
+    formula: { type: String, required: true },
+    confidencePct: { type: Number, required: true },
+    predictedProbabilityPct: { type: Number, required: true },
+    expectedImpactPaisa: { type: Number, required: true },
+    priorityScore: { type: Number, required: true },
+    sourceRefs: { type: [Schema.Types.Mixed], default: [] },
+    requiresHumanApproval: { type: Boolean, default: true },
+    status: { type: String, required: true, index: true },
+    proposedByUserId: { type: String, required: true },
+    proposedByEmail: { type: String, required: true },
+    approvedByUserId: String,
+    approvedByEmail: String,
+    decisionNote: String,
+    executionResult: Schema.Types.Mixed,
+    actualOutcomePaisa: Number,
+    evaluatedAt: String,
+    createdAt: { type: String, required: true },
+    decidedAt: String,
+    executedAt: String,
+  },
+  { versionKey: false },
+);
+aiDecisionSchema.index({organizationId:1,targetId:1,actionType:1,status:1});
+aiDecisionSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
+export const AiDecisionModel = models.AiDecision || model("AiDecision", aiDecisionSchema);

@@ -84,14 +84,55 @@ const ads = z
     cost: money,
   })
   .strict();
-const schemas = { shelf, search, ads };
+const geo = z
+  .object({
+    at,
+    platform,
+    city: tag,
+    pin: place.pin,
+    store: tag,
+    latitude: dec.refine((x) => x >= 6 && x <= 38),
+    longitude: dec.refine((x) => x >= 68 && x <= 98),
+  })
+  .strict();
+const promotion = z
+  .object({
+    ...place,
+    product: tag,
+    offer: text,
+    ends: z
+      .string()
+      .datetime({ offset: true })
+      .transform((x) => new Date(x).toISOString()),
+  })
+  .strict();
+const economics = z.object({ ...place, netPerUnit: money, costPerUnit: money }).strict();
+const lift = z
+  .object({
+    ...place,
+    campaign: tag,
+    study: tag,
+    exposed: pos,
+    holdout: pos,
+    exposedSales: money,
+    holdoutSales: money,
+  })
+  .strict();
+const schemas = { shelf, search, ads, geo, promotion, economics, lift };
 export const formats = {
+  geo: geo.keyof().options.join(","),
+  promotion: promotion.keyof().options.join(","),
+  economics: economics.keyof().options.join(","),
+  lift: lift.keyof().options.join(","),
   shelf: shelf.keyof().options.join(","),
   search: search.keyof().options.join(","),
   ads: ads.keyof().options.join(","),
 };
 export const feed = z
-  .object({ kind: z.enum(["shelf", "search", "ads"]), csv: z.string().max(300000).min(1) })
+  .object({
+    kind: z.enum(["shelf", "search", "ads", "geo", "promotion", "economics", "lift"]),
+    csv: z.string().max(300000).min(1),
+  })
   .strict();
 export const requestAction = z
   .object({
@@ -130,6 +171,9 @@ type Payload =
   | ({ kind: "shelf" } & Shelf)
   | ({ kind: "search" } & Search)
   | ({ kind: "ads" } & Ad)
+  | {
+      [K in "geo" | "promotion" | "economics" | "lift"]: { kind: K } & z.infer<(typeof schemas)[K]>;
+    }["geo" | "promotion" | "economics" | "lift"]
   | Command;
 export type MarketEvent = {
   id: string;
@@ -140,6 +184,7 @@ export type MarketEvent = {
   createdAt: string;
   payload: {
     source: string;
+    licenseRef?: string;
     reliability: "Provider signed" | "Workspace declared";
     record: Payload;
   };
@@ -167,8 +212,8 @@ export const rows = (events: MarketEvent[]) =>
 const only = <K extends Payload["kind"]>(all: Row[], kind: K) =>
   all.filter((x): x is Of<K> => x.kind === kind);
 const key = (...s: (string | number)[]) => s.join("|");
-const location = (x: Shelf | Ad | Search) => key(x.platform, x.store, x.pin);
-const group = (x: Shelf | Ad | Search) => key(location(x), x.sku);
+const location = (x: Pick<Shelf, "platform" | "store" | "pin">) => key(x.platform, x.store, x.pin);
+const group = (x: Pick<Shelf, "platform" | "store" | "pin" | "sku">) => key(location(x), x.sku);
 const product = (x: Shelf | Search) => key(x.platform, x.product);
 const skuKey = (x: Shelf) => key(location(x), x.product);
 const campaign = (x: Ad) => key(x.platform, x.campaign);
@@ -197,12 +242,57 @@ function parse(data: z.infer<typeof feed>): Payload[] {
     return { kind, ...result.data } as Payload;
   });
 }
-function validateObservation(x: Shelf | Search | Ad, kind: string, prior: Row[]) {
+function validateObservation(x: Extract<Payload, { store: string }>, kind: string, prior: Row[]) {
   const scope = prior.filter((p) => "store" in p && location(p) === location(x));
   check(
     !scope.some((p) => "city" in p && p.city !== x.city),
     "Conflicting city for this PIN and store",
   );
+  if (x.kind === "geo") {
+    check(!only(scope, "geo").some((p) => p.at === x.at), "Duplicate store coordinates");
+    return;
+  }
+  if (x.kind === "promotion" || x.kind === "economics") {
+    check(
+      only(scope, "shelf").some(
+        (p) =>
+          p.sku === x.sku &&
+          p.at <= x.at &&
+          (x.kind === "promotion" ? p.product === x.product : p.owner === "own"),
+      ),
+      "Map this listing in shelf first",
+    );
+    if (x.kind === "promotion") {
+      check(
+        x.ends > x.at &&
+          !only(scope, "promotion").some(
+            (p) => p.product === x.product && p.offer === x.offer && p.at === x.at,
+          ),
+        "Invalid promotion dates or duplicate offer",
+      );
+    } else
+      check(
+        !only(scope, "economics").some((p) => p.sku === x.sku && p.at === x.at),
+        "Duplicate unit economics",
+      );
+    return;
+  }
+  if (x.kind === "lift") {
+    check(
+      only(scope, "ads").some(
+        (p) =>
+          p.sku === x.sku && p.campaign === x.campaign && day(p.at) === day(x.at) && p.at <= x.at,
+      ),
+      "Import the matching daily campaign first",
+    );
+    check(
+      !only(scope, "lift").some(
+        (p) => p.sku === x.sku && p.campaign === x.campaign && day(p.at) === day(x.at),
+      ),
+      "One experiment per store, campaign, SKU and IST day",
+    );
+    return;
+  }
   if ("owner" in x) {
     check(
       x.price != null || x.stock != null || x.rating != null || !!x.title,
@@ -358,7 +448,14 @@ function validateCommand(x: Command, all: Row[], signed: boolean) {
 export function append(
   events: MarketEvent[],
   data: z.infer<typeof feed> | Command,
-  ctx: { organizationId: string; actor: string; authorId: string; source: string; signed: boolean },
+  ctx: {
+    organizationId: string;
+    actor: string;
+    authorId: string;
+    source: string;
+    signed: boolean;
+    licenseRef?: string;
+  },
 ) {
   const prior = rows(events);
   const inputs = "csv" in data ? parse(data) : [data];
@@ -376,6 +473,7 @@ export function append(
       payload: {
         record,
         source: ctx.source,
+        ...(ctx.signed && ctx.licenseRef ? { licenseRef: ctx.licenseRef } : {}),
         reliability: ctx.signed ? "Provider signed" : "Workspace declared",
       },
     };
@@ -580,12 +678,11 @@ export function report(events: MarketEvent[], now = Date.now()) {
       ids: [...new Set(list.flatMap((x) => (x.stockId ? [x.id, x.stockId] : [x.id])))],
     };
   });
+  const owned = new Set(shelves.filter((p) => p.owner === "own").map(product));
   const visibility = buckets(searches, (x) => key(location(x), x.at, x.keyword, x.channel)).map(
     (list) => {
       const x = list[0],
-        own = list.filter((p) =>
-          shelves.some((l) => product(l) === product(p) && l.owner === "own"),
-        );
+        own = list.filter((p) => owned.has(product(p)));
       return {
         at: x.at,
         platform: x.platform,
@@ -607,6 +704,7 @@ export function report(events: MarketEvent[], now = Date.now()) {
     share: round((100 * list.filter((x) => x.owner === "own").length) / list.length),
     ids: list.map((x) => x.id),
   }));
+  const ownStock = new Map(products.filter((p) => p.owner === "own").map((p) => [group(p), p]));
   const campaigns = buckets(adRows, (x) => key(campaign(x), day(x.at))).map((list) => {
     const x = list.at(-1)!,
       spend = sum(list.map((a) => a.spend)),
@@ -616,7 +714,7 @@ export function report(events: MarketEvent[], now = Date.now()) {
     const current = audit.filter((r) => r.campaign === x.campaign && r.platform === x.platform);
     const status = current.filter((r) => r.state !== "FAILED").at(-1)?.state ?? "UNKNOWN";
     const keywords = list.map((a) => {
-      const own = products.find((p) => group(p) === group(a) && p.owner === "own");
+      const own = ownStock.get(group(a));
       const stock = own?.stock ?? null;
       const profit = safe(a.paid - a.spend - a.cost);
       return {
@@ -634,6 +732,7 @@ export function report(events: MarketEvent[], now = Date.now()) {
               : null,
       };
     });
+    const flagged = keywords.filter((k) => k.warning);
     const recommendation =
       now - Date.parse(x.at) > ttl
         ? "Refresh campaign report"
@@ -647,6 +746,9 @@ export function report(events: MarketEvent[], now = Date.now()) {
                 ? "Review resume"
                 : "Monitor";
     return {
+      flaggedSpend: sum(flagged.map((k) => k.spend)),
+      headroom: Math.max(0, x.budget - spend),
+      marginPct: paid ? round(((paid - spend - cost) * 100) / paid) : null,
       day: day(x.at),
       campaign: x.campaign,
       platform: x.platform,
@@ -663,7 +765,187 @@ export function report(events: MarketEvent[], now = Date.now()) {
       latest: !adRows.some((a) => campaign(a) === campaign(x) && a.at > x.at),
     };
   });
+  // All joins stay inside one workspace, platform, PIN and store.
+  const coordinates = new Map(
+    only(all, "geo")
+      .sort(chronological)
+      .map((r) => [location(r), r]),
+  );
+  const costs = new Map(
+    only(all, "economics")
+      .sort(chronological)
+      .map((r) => [group(r), r]),
+  );
+  const coverage = buckets(products, location).map((list) => {
+    const { platform, city, pin, store } = list[0],
+      point = coordinates.get(location(list[0]));
+    const known = list.filter((p) => p.stock != null);
+    return {
+      platform,
+      city,
+      pin,
+      store,
+      latitude: point?.latitude ?? null,
+      longitude: point?.longitude ?? null,
+      observed: list.length,
+      known: known.length,
+      inStock: known.filter((p) => p.stock! > 0).length,
+      own: known.filter((p) => p.owner === "own").length,
+      stale: list.filter((p) => !p.fresh).length,
+      ids: [
+        ...new Set([
+          ...list.flatMap((p) => [p.id, ...(p.stockId ? [p.stockId] : [])]),
+          ...(point ? [point.id] : []),
+        ]),
+      ],
+    };
+  });
+  const health = buckets(
+    all.filter((r): r is Extract<Row, { store: string }> => "store" in r),
+    (r) => key(r.source, r.reliability, r.platform, r.kind),
+  ).map((list) => {
+    const last = list.sort(chronological).at(-1)!;
+    return {
+      source: last.source,
+      reliability: last.reliability,
+      platform: last.platform,
+      kind: last.kind,
+      count: list.length,
+      at: last.at,
+      age: round((now - Date.parse(last.at)) / hour),
+      fresh: now - Date.parse(last.at) <= ttl,
+      ids: [last.id],
+    };
+  });
+  const offers = only(all, "promotion")
+    .sort(chronological)
+    .reverse()
+    .map((x) => ({ ...x, active: Date.parse(x.ends) > now, fresh: now - Date.parse(x.at) <= ttl }));
+  const benchmarks = buckets(fresh, (x) => key(x.platform, x.city, x.category)).map((list) => {
+    const stats = (owner: Shelf["owner"]) => {
+      const side = list.filter((p) => p.owner === owner),
+        known = side.filter((p) => p.stock != null);
+      const discounts = side.flatMap((p) => (p.discount == null ? [] : [p.discount]));
+      return {
+        items: new Set(side.map((p) => p.product)).size,
+        known: known.length,
+        available: known.length
+          ? round((known.filter((p) => p.stock! > 0).length * 100) / known.length)
+          : null,
+        discount: discounts.length
+          ? round(discounts.reduce((s, x) => s + x, 0) / discounts.length)
+          : null,
+      };
+    };
+    const { city, platform, category } = list[0];
+    return {
+      city,
+      platform,
+      category,
+      own: stats("own"),
+      rival: stats("rival"),
+      ids: [...new Set(list.flatMap((p) => [p.id, p.stockId ?? p.id]))],
+    };
+  });
+  const ownMarkets = new Set(
+    fresh.filter((p) => p.owner === "own").map((p) => key(p.platform, p.sku)),
+  );
+  const ownCities = new Set(
+    fresh.filter((p) => p.owner === "own").map((p) => key(p.platform, p.city, p.sku)),
+  );
+  const growth = buckets(fresh, group)
+    .map((list) => {
+      const { platform, city, store, pin, sku } = list[0],
+        own = list.find((p) => p.owner === "own");
+      const rivals = list.filter((p) => p.owner === "rival" && p.stock! > 0);
+      const cost = costs.get(group(list[0]));
+      const margin =
+        cost && now - Date.parse(cost.at) <= 30 * ttl ? cost.netPerUnit - cost.costPerUnit : null;
+      const daily = new Map<string, Of<"shelf">>();
+      for (const row of own?.history ?? []) {
+        if (row.rate != null && day(row.at) >= day(new Date(now - 6 * ttl).toISOString()))
+          daily.set(day(row.at), row);
+      }
+      const samples = [...daily.values()];
+      const demand =
+        samples.length >= 3 && now - Date.parse(samples.at(-1)!.at) <= ttl
+          ? round((7 * samples.reduce((n, r) => n + r.rate!, 0)) / samples.length)
+          : null;
+      const units =
+        demand != null && own?.stock != null ? Math.max(0, Math.ceil(demand) - own.stock) : null;
+      const contribution = units != null && margin != null ? safe(units * margin) : null;
+      const action = !own
+        ? !rivals.length
+          ? "Check rival availability"
+          : !ownMarkets.has(key(platform, sku))
+            ? "Investigate marketplace"
+            : !ownCities.has(key(platform, city, sku))
+              ? "Investigate city"
+              : "Check assortment"
+        : own.stock == null
+          ? "Refresh inventory"
+          : margin != null && margin <= 0
+            ? "Review unit economics"
+            : units == null
+              ? "Collect demand history"
+              : !units
+                ? "Covered"
+                : margin == null
+                  ? "Check unit costs"
+                  : own.stock === 0
+                    ? "Restore availability"
+                    : "Review replenishment";
+      return {
+        platform,
+        city,
+        store,
+        pin,
+        sku,
+        action,
+        rivals: rivals.length,
+        stock: own?.stock ?? null,
+        days: samples.length,
+        demand,
+        units,
+        margin,
+        contribution,
+        ids: [
+          ...new Set([
+            ...list.flatMap((p) => [p.id, p.stockId ?? p.id]),
+            ...samples.map((r) => r.id),
+            ...(cost ? [cost.id] : []),
+          ]),
+        ],
+      };
+    })
+    .sort((a, b) => (b.contribution ?? 0) - (a.contribution ?? 0));
+  const slices = buckets(adRows, (r) => key(group(r), r.campaign, day(r.at)));
+  const spending = new Map(
+    slices.map((list) => [key(group(list[0]), list[0].campaign, day(list[0].at)), list]),
+  );
+  const studies = only(all, "lift").map((x) => {
+    const ads = spending.get(key(group(x), x.campaign, day(x.at))) ?? [];
+    const spend = sum(ads.map((a) => a.spend));
+    // Holdout sales normalized to exposed audience, rounded once to a paisa.
+    const n = BigInt(x.holdout);
+    const baseline = safe(Number((BigInt(x.holdoutSales) * BigInt(x.exposed) + n / 2n) / n));
+    const incremental = safe(x.exposedSales - baseline);
+    return {
+      ...x,
+      baseline,
+      incremental,
+      spend,
+      iroas: spend ? round(incremental / spend) : null,
+      ids: [x.id, ...ads.map((a) => a.id)],
+    };
+  });
   return {
+    coverage,
+    health,
+    offers,
+    benchmarks,
+    growth,
+    studies,
     revision: events.length,
     asOf: new Date(now).toISOString(),
     formats,

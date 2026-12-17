@@ -26,6 +26,9 @@ import {
   tokens,
 } from "./providers";
 import { ScheduleSchema } from "./dto/connectors.dto";
+import { NotificationsService } from "../notifications/notifications.service";
+import { accounting,destination } from "./journals";
+import { inspect } from "./layout";
 import type { z } from "zod";
 
 const iso = (time = Date.now()) => new Date(time).toISOString();
@@ -37,6 +40,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private running = false;
   constructor(
+    private notify: NotificationsService,
     private db: DatabaseService,
     private connectors: ConnectorsService,
     private ingestion: IngestionService,
@@ -45,8 +49,13 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
   onModuleInit() {
     if (process.env.NODE_ENV !== "test" && process.env.CONNECTOR_SCHEDULER !== "off") {
       this.timer = setInterval(
-        () => void this.tick().catch(() => Logger.error("Connector scheduler tick failed")),
-        60000,
+        () =>
+          void this.tick().catch((err) =>
+            Logger.error(
+              `Connector scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`,
+            ),
+          ),
+        64000,
       );
       this.timer.unref();
     }
@@ -55,7 +64,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     clearInterval(this.timer);
   }
   async tick() {
-    if (this.running) return;
+    if (this.running || !this.db.isReady()) return;
     this.running = true;
     try {
       const due = await this.db.findMany(
@@ -66,7 +75,11 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       for (const c of due) {
         const user = await this.db.findOne("users", { id: c.syncOwner });
         const org = await this.db.findOne("organizations", { id: c.organizationId });
+        const profile = org?.accessRules?.find((x) => x.userId === c.syncOwner);
         if (
+          (profile &&
+            (!profile.read.includes("connectors") || !profile.write.includes("connectors"))) ||
+          (org?.paidUntil && Date.parse(org.paidUntil) < Date.now()) ||
           !user ||
           !org ||
           org.workspaceMode === "SANDBOX" ||
@@ -99,13 +112,14 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     const organizationId = user.activeOrganizationId;
     const c = await this.db.findOne("erpConnections", { id, organizationId });
     if (!c) throw new NotFoundException("Source not found");
-    if (["ZOHO_BOOKS", "TALLY_PRIME"].includes(c.provider))
+    if (accounting.includes(c.provider) && !dto.verifyOnly)
       throw new BadRequestException("Voucher posting requires manual review");
     const updated = await this.db.updateOne(
       "erpConnections",
       { id, organizationId, ...available() },
       {
         autoSync: dto.enabled,
+        notifyFailures: dto.notifyFailures ?? false,
         syncOwner: user.id,
         syncIntervalMinutes: dto.minutes,
         nextSyncAt: iso(),
@@ -115,6 +129,30 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     );
     if (!updated) throw new ConflictException("Source busy");
     return { ok: true, enabled: dto.enabled };
+  }
+  async approveLayout(user: User, id: string, digest: string) {
+    const organizationId = user.activeOrganizationId;
+    return this.db.runTransaction(async () => {
+      await this.db.lockFinance(organizationId);
+      const c = await this.db.findOne("erpConnections", { id, organizationId });
+      const pending = c?.pendingLayout;
+      if (!c || !pending || pending.digest !== digest)
+        throw new ConflictException("Review the latest layout");
+      const approved = { ...pending, reviewedBy: user.id, reviewedAt: iso() };
+      const saved = await this.db.updateOne(
+        "erpConnections",
+        { id, organizationId, updatedAt: c.updatedAt, ...available() },
+        {
+          layouts: [...(c.layouts || []).filter((x) => x.key !== pending.key), approved],
+          pendingLayout: null,
+          updatedAt: iso(),
+          lastIssue: "",
+          nextSyncAt: iso(),
+        },
+      );
+      if (!saved) throw new ConflictException("Source changed. Refresh first.");
+      return { ok: true };
+    });
   }
   private async access(c: Connection) {
     const secret = JSON.parse(decryptSecret(c.encryptedConfig)) as Credentials;
@@ -147,19 +185,20 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       return credentials.secretToken;
     });
   }
-  async run(user: User, id: string, days?: number, scheduled = false) {
+  async run(user: User, id: string, days?: number, scheduled = false, windowDays?: number) {
     const organizationId = user.activeOrganizationId,
       runId = randomToken(16),
-      started = Date.now(),
-      to = iso(started);
+      started = Date.now();
+    let to = iso(started);
     const filter = { id, organizationId };
     const org = await this.db.findOne("organizations", { id: organizationId });
     if (!org || org.workspaceMode === "SANDBOX")
       throw new BadRequestException("Switch to a live workspace to sync");
     const original = await this.db.findOne("erpConnections", filter);
     if (!original) throw new NotFoundException("Connection not found");
+    const checking = accounting.includes(original.provider);
     const catalog = catalogProviders.includes(original.provider);
-    if (!catalog && !isInbox(original.provider) && !(original.provider in markets))
+    if (!checking && !catalog && !isInbox(original.provider) && !(original.provider in markets))
       throw new BadRequestException("This connector cannot pull reports");
     const c = await this.db.updateOne(
       "erpConnections",
@@ -171,7 +210,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       { runId, lockUntil: iso(started + 900000), lastAttemptAt: to },
     );
     if (!c) throw new ConflictException("Sync already running or schedule changed");
-    const from =
+    let from =
       (!days && c.retryFrom) ||
       iso(
         days
@@ -180,6 +219,17 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             ? Date.parse(c.cursorAt) - 300000
             : started - 7 * 86400000,
       );
+    // A manual short retry must never advance past an older outstanding window.
+    if (c.retryFrom && c.retryFrom < from) from = c.retryFrom;
+    if (!c.retryFrom && c.cursorAt && c.cursorAt < from)
+      from = iso(Date.parse(c.cursorAt) - 300000);
+    // Bounded retries process oldest records first without losing an existing live cursor.
+    if (windowDays && !checking && !catalog)
+      to = iso(Math.min(started, Date.parse(from) + windowDays * 86400000));
+    const partial = Date.parse(to) < started;
+    const layouts = [...(c.layouts || [])];
+    let pendingLayout = c.pendingLayout || null;
+    const quality: { key: string; score: number; missing: string[] }[] = [];
     const imported: string[] = [],
       seen = new Set<string>();
     let unmapped = 0,
@@ -189,9 +239,15 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
       received = 0,
       matched = 0,
       records = 0;
-    const syncType = catalog ? "CATALOG_PULL" : isInbox(c.provider) ? "INBOX_PULL" : "REPORT_PULL";
+    const syncType = checking
+      ? "RECEIPT_CHECK"
+      : catalog
+        ? "CATALOG_PULL"
+        : isInbox(c.provider)
+          ? "INBOX_PULL"
+          : "REPORT_PULL";
     const finish = async (error: string) => {
-      const missing = (c.expectedReports || []).filter((t) => !seen.has(t));
+      const missing = checking ? [] : (c.expectedReports || []).filter((t) => !seen.has(t));
       const failures = error ? (c.failures || 0) + 1 : 0;
       const nextSyncAt = iso(
         Date.now() +
@@ -200,7 +256,10 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
               ? Math.min(360, 5 * 2 ** Math.min(failures - 1, 7))
               : c.syncIntervalMinutes || 60),
       );
+      const issue = error || (missing.length ? "Missing reports: " + missing.join(", ") : "");
       const summary = {
+        quality,
+        partial,
         from,
         to,
         scheduled,
@@ -220,13 +279,24 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             "erpConnections",
             { ...filter, runId },
             {
+              layouts,
+              pendingLayout,
+              lastIssue: issue,
+              ...(imported.length ? { lastReportAt: iso() } : {}),
               lockUntil: "",
               runId: "",
-              retryFrom: error ? from : "",
+              retryFrom: error ? from : partial ? to : "",
               failures,
               lastError: error,
               nextSyncAt,
-              ...(!error ? { lastSyncedAt: iso(), cursorAt: to } : {}),
+              ...(checking
+                ? { receiptCheckAt: iso() }
+                : !error
+                  ? {
+                      lastSyncedAt: iso(),
+                      cursorAt: c.cursorAt && c.cursorAt > to ? c.cursorAt : to,
+                    }
+                  : {}),
             },
           ))
         )
@@ -243,10 +313,46 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
           payloadSummary: summary,
         });
       });
+      if (scheduled && issue && issue !== c.lastIssue && c.notifyFailures && user.email) {
+        try {
+          await this.notify.dispatchMessage(
+            organizationId,
+            user.email,
+            [
+              "PulseShelf connector needs review",
+              c.provider,
+              issue,
+              "Open Imports → Data Centre to review.",
+            ].join("\n"),
+          );
+        } catch {
+          Logger.warn("Connector alert could not be delivered");
+        }
+      }
       return summary;
     };
     try {
-      if (catalog) {
+      if (checking) {
+        const receipts = await this.db.findMany(
+          "erpSyncLogs",
+          {
+            organizationId,
+            connectionId: id,
+            verification: { $exists: true },
+            status: "PUSHED_LIVE",
+          },
+          { sort: { createdAt: -1 }, limit: 10 },
+        );
+        for (const receipt of receipts) {
+          if (!receipt.verification || receipt.verification.destination!==destination(c)) continue;
+          received++;
+          const check = await this.connectors.verifyReceipt(user, id, receipt.id);
+          if (check.ok) matched++;
+          records++;
+        }
+        if (matched !== received)
+          throw new ProviderError("Unverified external vouchers. Review the accounting receipts.");
+      } else if (catalog) {
         const items = await readCatalog(c);
         received = items.length;
         await this.db.runTransaction(async () => {
@@ -285,25 +391,54 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
             }))
           )
             throw new ProviderError("Sync lease expired");
-          const out = await this.ingestion.uploadFile(
-            user,
-            {
-              platform: file.platform,
-              docType: file.docType,
-              fileName: file.name,
-              content: "",
-              sheetName: file.sheetName || (/\.xlsx$/i.test(file.name) ? "*" : undefined),
-            },
-            {
-              originalname: file.name,
-              buffer: file.bytes,
-              mimetype: file.name.endsWith(".pdf")
-                ? "application/pdf"
-                : file.name.endsWith(".xlsx")
-                  ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  : "text/csv",
-            } as Express.Multer.File,
-          );
+          const sheetName = file.sheetName || (/\.xlsx$/i.test(file.name) ? "*" : undefined);
+          let checked: ReturnType<typeof inspect> | undefined;
+          let blocked: unknown;
+          const out = await this.ingestion
+            .uploadFile(
+              user,
+              {
+                platform: file.platform,
+                docType: file.docType,
+                fileName: file.name,
+                content: "",
+                sheetName,
+              },
+              {
+                originalname: file.name,
+                buffer: file.bytes,
+                mimetype: file.name.endsWith(".pdf")
+                  ? "application/pdf"
+                  : file.name.endsWith(".xlsx")
+                    ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    : "text/csv",
+              } as Express.Multer.File,
+              (preview) => {
+                try {
+                  const { layout, score, missing } = inspect(file, preview);
+                  checked = { layout, score, missing };
+                  const prior = layouts.find((x) => x.key === layout.key);
+                  if (prior && prior.digest !== layout.digest) {
+                    pendingLayout = layout;
+                    throw new ProviderError(
+                      "Report format changed. Review the new columns in Data Centre.",
+                    );
+                  }
+                } catch (e) {
+                  blocked = e;
+                  throw e;
+                }
+              },
+            )
+            .catch((e) => {
+              throw blocked || e;
+            });
+          if (checked) {
+            const { layout, score, missing } = checked;
+            quality.push({ key: layout.key, score, missing });
+            if (!layouts.some((x) => x.key === layout.key)) layouts.push(layout);
+            if (pendingLayout?.key === layout.key) pendingLayout = null;
+          }
           seen.add(file.docType);
           if (out.deduplicated) duplicates++;
           else {

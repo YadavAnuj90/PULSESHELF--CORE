@@ -1,3 +1,4 @@
+import { BenchmarksController,ResearchController } from "./benchmarks.controller";
 import { MarginsController } from "./margins.controller";
 import { MarketController, MarketFeedController, MarketService } from "./market.controller";
 import { Module } from "@nestjs/common";
@@ -7,7 +8,7 @@ import { ProfitabilityService } from "./profitability.service";
 
 @Module({
   imports: [TaxModule],
-  controllers: [ProfitabilityController, MarginsController, MarketController, MarketFeedController],
+  controllers: [BenchmarksController,ResearchController,ProfitabilityController, MarginsController, MarketController, MarketFeedController],
   providers: [ProfitabilityService, MarketService],
 })
 export class ProfitabilityModule {}

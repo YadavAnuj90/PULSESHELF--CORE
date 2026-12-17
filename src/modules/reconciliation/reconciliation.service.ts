@@ -1726,7 +1726,7 @@ export class ReconciliationService {
     };
   }
 
-  async computeMultiSlabAccounting(organizationId: string) {
+  async computeMultiSlabAccounting(organizationId: string, allowEmptySummary = false) {
     const [org, payouts, recs, skus, cards] = await Promise.all([
       this.db.findOne("organizations", { id: organizationId }),
       this.db.findMany("payoutRecords", { organizationId }),
@@ -1739,7 +1739,7 @@ export class ReconciliationService {
 
     const grossTotalPaisa = payouts.reduce((s, p) => s + paisa(p.grossSalesInr), 0);
 
-    if (grossTotalPaisa === 0 && claimsSuspensePaisa === 0) {
+    if (!allowEmptySummary && grossTotalPaisa === 0 && claimsSuspensePaisa === 0) {
       throw new BadRequestException(
         "No payout settlements or reconciliation claims found for Tally export. Upload portal files or load Sample Sandbox first.",
       );
@@ -1978,7 +1978,7 @@ export class ReconciliationService {
   }
 
   async getExportSummary(user: User) {
-    const acc = await this.computeMultiSlabAccounting(user.activeOrganizationId);
+    const acc = await this.computeMultiSlabAccounting(user.activeOrganizationId, true);
     return {
       ok: true,
       balanced: acc.balanced,

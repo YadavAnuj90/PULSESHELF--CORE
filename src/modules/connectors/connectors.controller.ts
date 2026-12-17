@@ -14,7 +14,11 @@ import {
   UseGuards,
 } from "@nestjs/common";
 import { ApiOkResponse, ApiOperation, ApiParam, ApiQuery, ApiTags } from "@nestjs/swagger";
-import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import {
+  ApiAuthSecurity,
+  ApiValidationError,
+  ApiZodBody,
+} from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
@@ -45,7 +49,9 @@ export class ConnectorsController {
 
   @Get()
   @Roles("founder", "ca", "ops")
-  @ApiOperation({ summary: "List configured ERP, marketplace, and inbox OAuth connectors (secrets masked)" })
+  @ApiOperation({
+    summary: "List configured ERP, marketplace, and inbox OAuth connectors (secrets masked)",
+  })
   @ApiOkResponse({ description: "Configured connectors." })
   list(@CurrentUser() user: User) {
     return this.connectorsService.list(user);
@@ -93,6 +99,19 @@ export class ConnectorsController {
   ) {
     return this.connectorsService.completeOAuth(user, dto.state, dto.code);
   }
+  @Post(":id/layout/:digest")
+  @Roles("founder", "ca")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Approve the reviewed column mapping for a held report" })
+  @ApiParam({ name: "id", description: "Connector ID" })
+  @ApiParam({ name: "digest", description: "Pending report layout SHA-256" })
+  approveLayout(
+    @CurrentUser() user: User,
+    @Param("id") id: string,
+    @Param("digest") digest: string,
+  ) {
+    return this.automation.approveLayout(user, id, digest);
+  }
   @Post(":id/run")
   @HttpCode(200)
   @Roles("founder", "ca")
@@ -106,7 +125,7 @@ export class ConnectorsController {
     @Param("id") id: string,
     @Body(new ZodValidationPipe(RunSchema)) dto: z.infer<typeof RunSchema>,
   ) {
-    return this.automation.run(user, id, dto.days);
+    return this.automation.run(user, id, dto.days, false, dto.windowDays);
   }
   @Post(":id/schedule")
   @HttpCode(200)
@@ -145,10 +164,21 @@ export class ConnectorsController {
     return this.connectorsService.remove(user, id);
   }
 
+  @Post(":id/verify/:logId")
+  @HttpCode(200)
+  @Roles("founder", "ca")
+  @ApiOperation({ summary: "Compare a posted voucher against the external accounting ledger" })
+  @ApiParam({ name: "id", description: "Connector ID" })
+  @ApiParam({ name: "logId", description: "Posting receipt ID" })
+  verifyReceipt(@CurrentUser() user: User, @Param("id") id: string, @Param("logId") logId: string) {
+    return this.connectorsService.verifyReceipt(user, id, logId);
+  }
   @Post(":id/push-vouchers")
   @HttpCode(HttpStatus.OK)
   @Roles("founder", "ca")
-  @ApiOperation({ summary: "Push balanced settlement or recovery reversal journals to Zoho Books / TallyPrime" })
+  @ApiOperation({
+    summary: "Push balanced settlement or recovery reversal journals to Zoho Books / TallyPrime",
+  })
   @ApiParam({ name: "id", description: "Connector ID" })
   @ApiZodBody(PushVouchersSchema)
   @ApiOkResponse({ description: "Voucher push summary." })
@@ -181,7 +211,9 @@ export class ConnectorsController {
   @Post(":id/sync-inbox")
   @HttpCode(HttpStatus.OK)
   @Roles("founder", "ca", "ops")
-  @ApiOperation({ summary: "Pull or ingest PO/GRN/Debit Note attachments from Gmail/Outlook connector" })
+  @ApiOperation({
+    summary: "Pull or ingest PO/GRN/Debit Note attachments from Gmail/Outlook connector",
+  })
   @ApiParam({ name: "id", description: "Connector ID" })
   @ApiZodBody(SyncInboxSchema)
   @ApiOkResponse({ description: "Inbox sync batch results." })

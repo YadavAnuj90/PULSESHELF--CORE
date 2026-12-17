@@ -1,0 +1,9 @@
+Quarterly research release controls
+
+Publication is off by default. Keep BENCHMARK_APPROVALS_JSON empty until independent privacy and competition-law reviewers have assessed the intended release, its methodology, scope of permission, historical lag, suppression rules, differentiation risk and audience. Record their actual approvals outside the application. Environment references are operator attestations. They cannot verify a signature or replace review.
+
+Use the private authorization journal to verify active owner consent and source quality for the specific quarter. Check that each verified economic group contributes only once, including across related companies or common control. Exclude mixed or misclassified categories, questionable feeds and unreliable contributors. Use opaque stable group identifiers. Keep all review materials and membership lists private.
+
+BENCHMARK_APPROVALS_JSON accepts an array of up to eight quarterly objects. Each needs version (IN-Q1-v1), quarter (YYYY-Qn), privacyReview, competitionReview and contributions. Each contribution contains id (the exact authorization event UUID) and group (the verified economic group identifier). Never use a client-exposed variable. Each quarter requires its own review and a fixed list of at least ten independent groups. Keep one immutable cohort per quarter. Do not issue alternative slices or overlapping replacements. Reviewers should assess whether a higher minimum or greater delay is necessary.
+
+Each GET rechecks owner identity, workspace mode and authorization status. Withdrawals or missing workspaces suppress the entire affected release. Remove invalid approvals from configuration. Do not edge-cache /api/research responses. Previously copied public reports cannot be recalled. Verify production access controls and backups before collecting data.

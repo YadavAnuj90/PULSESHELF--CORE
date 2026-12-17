@@ -1,3 +1,17 @@
+import { z } from "zod";
+import {
+  accounting,
+  bridges,
+  bridgeReceipt,
+  signature,
+  tallyVouchers,
+  validTallyReceipt,
+  limitedXml,
+  readJournal,
+  destination,
+  Proof,
+} from "./journals";
+import { providerJson } from "./providers";
 import { consent, exchange, Credentials, catalogProviders, domains, endpoint } from "./providers";
 
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
@@ -27,7 +41,7 @@ import type {
   UpsertConnectorDto,
 } from "./dto/connectors.dto";
 
-const DEFAULT_PORTAL_SENDERS = ["blinkit.com", "zeptonow.com", "swiggy.in", "flipkart.com"];
+const DEFAULT_PORTAL_SENDERS = Object.keys(domains);
 
 @Injectable()
 export class ConnectorsService {
@@ -99,12 +113,17 @@ export class ConnectorsService {
 
   async list(user: User) {
     const orgId = user.activeOrganizationId;
-    const [connections, logs] = await Promise.all([
+    const [connections, logs, receipts] = await Promise.all([
       this.db.findMany("erpConnections", { organizationId: orgId }),
       this.db.findMany(
         "erpSyncLogs",
         { organizationId: orgId },
         { sort: { createdAt: -1 }, limit: 25 },
+      ),
+      this.db.findMany(
+        "erpSyncLogs",
+        { organizationId: orgId, verification: { $exists: true } },
+        { sort: { createdAt: -1 }, limit: 100 },
       ),
     ]);
 
@@ -112,6 +131,7 @@ export class ConnectorsService {
       ok: true,
       connections: connections.map((c) => this.sanitize(c)),
       syncLogs: logs,
+      receipts: receipts.filter((r) => r.verification),
     };
   }
 
@@ -122,11 +142,23 @@ export class ConnectorsService {
       provider: dto.provider,
     });
 
+    if (
+      dto.provider === "ZOHO_BOOKS" &&
+      dto.externalOrgId &&
+      !/^\d+$/.test(dto.externalOrgId) &&
+      process.env.NODE_ENV !== "test"
+    )
+      throw new BadRequestException("Use a numeric Zoho organization ID");
+    if (bridges.includes(dto.provider) && !dto.externalOrgId)
+      throw new BadRequestException("Specify a company");
     const trimmedSecret = dto.secretToken.trim();
     const maskedSecret = trimmedSecret.length > 4 ? `••••${trimmedSecret.slice(-4)}` : "••••";
 
     const encryptedConfig = encryptSecret(
       JSON.stringify({
+        ...(dto.provider === "ZOHO_BOOKS" && dto.refreshToken
+          ? { refreshToken: dto.refreshToken, expires: 1 }
+          : {}),
         ...credentials,
         secretToken: trimmedSecret,
         companyName: dto.companyName ?? "",
@@ -141,7 +173,7 @@ export class ConnectorsService {
       provider: dto.provider,
       label: dto.label,
       ...(dto.endpointUrl ? { endpointUrl: dto.endpointUrl } : {}),
-      ...(dto.externalOrgId ? { externalOrgId: dto.externalOrgId } : {}),
+      externalOrgId:dto.externalOrgId??"",
       ...(isInbox
         ? {
             senderFilters:
@@ -158,6 +190,12 @@ export class ConnectorsService {
       syncOwner: user.id,
       retryFrom: "",
       cursorAt: "",
+      lastReportAt: "",
+      lastIssue: "",
+      layouts: [],
+      pendingLayout: null,
+      notifyFailures: false,
+      receiptCheckAt: "",
       lastError: "",
       lastSyncedAt: "",
       lockUntil: "",
@@ -213,6 +251,119 @@ export class ConnectorsService {
     return { ok: true };
   }
 
+  private async zohoToken(conn: ErpConnectionRecord) {
+    const cfg = JSON.parse(decryptSecret(conn.encryptedConfig)) as Credentials;
+    if (!cfg.refreshToken || (cfg.expires && cfg.expires > Date.now() + 120000))
+      return cfg.secretToken;
+    const client_id = process.env.ZOHO_CLIENT_ID,
+      client_secret = process.env.ZOHO_CLIENT_SECRET;
+    if (!client_id || !client_secret)
+      throw new BadRequestException("Zoho refresh is not configured");
+    return this.refreshOAuthTokenSingleFlight(conn.organizationId, conn.provider, async () => {
+      try {
+        const t = z
+          .object({ access_token: z.string().min(4), expires_in: z.number().int().positive() })
+          .parse(
+            await providerJson(
+              "https://accounts.zoho.in/oauth/v2/token",
+              {
+                method: "POST",
+                body: new URLSearchParams({
+                  grant_type: "refresh_token",
+                  refresh_token: cfg.refreshToken!,
+                  client_id,
+                  client_secret,
+                }),
+              },
+              false,
+            ),
+          );
+        const updated = await this.db.updateOne(
+          "erpConnections",
+          {
+            id: conn.id,
+            organizationId: conn.organizationId,
+            encryptedConfig: conn.encryptedConfig,
+          },
+          {
+            encryptedConfig: encryptSecret(
+              JSON.stringify({
+                ...cfg,
+                secretToken: t.access_token,
+                expires: Date.now() + t.expires_in * 1000,
+              }),
+            ),
+            maskedSecret: "••••" + t.access_token.slice(-4),
+          },
+        );
+        if (!updated) throw new Error();
+        return t.access_token;
+      } catch {
+        throw new BadRequestException("Zoho refresh failed. Check authorized access.");
+      }
+    });
+  }
+
+  async verifyReceipt(user: User, id: string, logId: string) {
+    const organizationId = user.activeOrganizationId;
+    const [conn, log, org] = await Promise.all([
+      this.db.findOne("erpConnections", { id, organizationId }),
+      this.db.findOne("erpSyncLogs", { id: logId, organizationId, connectionId: id }),
+      this.db.findOne("organizations", { id: organizationId }),
+    ]);
+    if (
+      !conn ||
+      !log?.verification ||
+      log.provider !== conn.provider ||
+      !accounting.includes(conn.provider)
+    )
+      throw new NotFoundException("No verifiable posting");
+    if (
+      !org ||
+      org.workspaceMode === "SANDBOX" ||
+      destination(conn) !== log.verification.destination
+    )
+      throw new BadRequestException("Switch to the original live company connection");
+    if (!log.externalRef && conn.provider === "ZOHO_BOOKS")
+      throw new BadRequestException(
+        "Missing Zoho journal ID. Check the external journal manually.",
+      );
+    const proof = log.verification;
+    const verification: Proof = {
+      ...proof,
+      checkedAt: new Date().toISOString(),
+      state: "UNAVAILABLE",
+      reason: "Readback unavailable. Check the connection and external records.",
+    };
+    try {
+      const token =
+        conn.provider === "ZOHO_BOOKS"
+          ? await this.zohoToken(conn)
+          : JSON.parse(decryptSecret(conn.encryptedConfig)).secretToken;
+      const match = await readJournal(conn, token, proof, log.externalRef || proof.reference);
+      verification.state = match ? "MATCHED" : "CONFLICT";
+      verification.reason = match
+        ? "External voucher matches"
+        : "Check the reference, posting status, date and ledger amounts. Correct the source and recheck.";
+    } catch {
+      /* Unavailable must never authorize a second posting. */
+    }
+    const saved = await this.db.updateOne(
+      "erpSyncLogs",
+      { id: log.id, organizationId, connectionId: id, status: log.status },
+      { verification },
+    );
+    if (!saved) throw new BadRequestException("Posting changed. Refresh first.");
+    await this.audit.record({
+      organizationId,
+      actor: user,
+      action: "ERP_VOUCHER_VERIFIED",
+      resourceType: "erp_sync",
+      resourceId: log.id,
+      details: { state: verification.state, reference: proof.reference },
+    });
+    return { ok: verification.state === "MATCHED", verification };
+  }
   async pushVouchers(user: User, id: string, dto: PushVouchersDto) {
     const orgId = user.activeOrganizationId;
     const conn = await this.db.findOne("erpConnections", {
@@ -220,16 +371,24 @@ export class ConnectorsService {
       organizationId: orgId,
     });
     if (!conn) throw new NotFoundException("Connector not found.");
-    if (conn.provider !== "ZOHO_BOOKS" && conn.provider !== "TALLY_PRIME") {
+    if (!accounting.includes(conn.provider)) {
       throw new BadRequestException(
         `${conn.provider} is a catalog OMS connector; use Zoho Books or TallyPrime to push accounting vouchers.`,
       );
     }
 
+    if (dto.livePush) {
+      const org = await this.db.findOne("organizations", { id: orgId });
+      if (!org || org.workspaceMode === "SANDBOX")
+        throw new BadRequestException("Live posting requires a live workspace");
+    }
     const secretObj = JSON.parse(decryptSecret(conn.encryptedConfig) || "{}") as {
       secretToken?: string;
     };
 
+    if (dto.livePush && conn.provider === "ZOHO_BOOKS")
+      secretObj.secretToken = await this.zohoToken(conn);
+    let verification: Proof | undefined;
     const dateStr = new Date().toISOString().slice(0, 10);
     let recordsAffected = 0;
     let payloadPreview: unknown;
@@ -237,12 +396,28 @@ export class ConnectorsService {
     let externalRef = `SIM_${conn.provider}_${Date.now().toString().slice(-6)}`;
 
     let postingId = "";
-    const reserve = async (payload: unknown) => {
+    const reserve = async (payload: unknown, digest: string, day = dateStr, legacyXml?:string) => {
       postingId =
         "post_" + sha256Hex(JSON.stringify([orgId, conn.provider, dto.voucherMode, payload]));
+      verification = {
+        reference: "PS-" + postingId.slice(5, 29),
+        day,
+        digest,
+        destination: destination(conn),
+        state: "UNVERIFIED",
+      };
       await this.db.runTransaction(async () => {
+        if (
+          !(await this.db.findOne("erpConnections", {
+            id,
+            organizationId: orgId,
+            updatedAt: conn.updatedAt,
+          }))
+        )
+          throw new BadRequestException("Connector changed");
         await this.db.lockFinance(orgId);
-        if (await this.db.findOne("erpSyncLogs", { id: postingId, organizationId: orgId }))
+        const previousId=legacyXml?"post_"+sha256Hex(JSON.stringify([orgId,conn.provider,dto.voucherMode,legacyXml])):postingId;
+        if (await this.db.findOne("erpSyncLogs", { id: {$in:[postingId,previousId]}, organizationId: orgId }))
           throw new BadRequestException(
             "This posting was already attempted. Check receipts before any further posting.",
           );
@@ -254,15 +429,11 @@ export class ConnectorsService {
           syncType: dto.voucherMode === "RECOVERY_REVERSAL" ? "RECOVERY_PUSH" : "VOUCHER_PUSH",
           recordsAffected: 0,
           status: "PENDING",
+          verification,
           createdAt: new Date().toISOString(),
         });
       });
     };
-    if (dto.livePush) {
-      const org = await this.db.findOne("organizations", { id: orgId });
-      if (!org || org.workspaceMode === "SANDBOX")
-        throw new BadRequestException("Live posting requires a live workspace");
-    }
     if (conn.provider === "TALLY_PRIME") {
       const xmlOut =
         dto.voucherMode === "RECOVERY_REVERSAL"
@@ -283,7 +454,24 @@ export class ConnectorsService {
         } catch {
           throw new BadRequestException("Approve the Tally URL before posting");
         }
-        await reserve(xmlOut.xml);
+        const v = tallyVouchers(xmlOut.xml)[0];
+        const digest = signature(v.lines);
+        const company = conn.externalOrgId;
+        if (!company && process.env.NODE_ENV !== "test")
+          throw new BadRequestException("Set the Tally company before posting");
+        await reserve(digest,digest,v.day.replace(/^(....)(..)(..)$/, "$1-$2-$3"),xmlOut.xml);
+        const companyXml = company
+          ?.replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+        const xml = xmlOut.xml
+          .replace(/<SVCURRENTCOMPANY>.*?<\/SVCURRENTCOMPANY>/s, (old) =>
+            companyXml ? "<SVCURRENTCOMPANY>" + companyXml + "</SVCURRENTCOMPANY>" : old,
+          )
+          .replace(
+            "<NARRATION>",
+            "<REFERENCE>" + verification!.reference + "</REFERENCE><NARRATION>",
+          );
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3500);
         try {
@@ -294,19 +482,15 @@ export class ConnectorsService {
               "Content-Type": "application/xml",
               Authorization: "Bearer " + secretObj.secretToken,
             },
-            body: xmlOut.xml,
+            body: xml,
             signal: controller.signal,
           });
           if (resp.ok) {
-            const response = await resp.text();
-            if (
-              !/<(?:CREATED|ALTERED)>[1-9]\d*<\//i.test(response) ||
-              /<(?:ERRORS)>[1-9]|<LINEERROR>/i.test(response)
-            )
-              throw new Error("Unconfirmed Tally import");
+            const response = await limitedXml(resp);
+            if (!validTallyReceipt(response)) throw new Error("Unconfirmed Tally import");
             this.recordConnectorSuccess(cbKey);
             pushStatus = "PUSHED_LIVE";
-            externalRef = `TALLY_HTTP_${resp.status}`;
+            externalRef = verification!.reference;
           } else {
             this.recordConnectorFailure(cbKey);
           }
@@ -317,6 +501,52 @@ export class ConnectorsService {
         } finally {
           clearTimeout(timeout);
         }
+      }
+    } else if (bridges.includes(conn.provider)) {
+      if (
+        !dto.livePush ||
+        !conn.externalOrgId ||
+        !secretObj.secretToken ||
+        dto.voucherMode !== "SETTLEMENT_JOURNAL"
+      )
+        throw new BadRequestException("Provide a company and confirm a live settlement journal");
+      const url = endpoint(conn);
+      const acc = await this.reconciliation.computeMultiSlabAccounting(orgId);
+      const lines = acc.entries.map((e) => ({ account: e.ledger, paisa: e.amountPaisa }));
+      const digest = signature(lines);
+      await reserve([conn.externalOrgId, digest], digest);
+      const reference = verification!.reference;
+      const payload = {
+        company: conn.externalOrgId,
+        currency: "INR",
+        date: dateStr,
+        reference,
+        lines,
+      };
+      recordsAffected = lines.length;
+      payloadPreview = payload;
+      try {
+        const receipt = bridgeReceipt.parse(
+          await providerJson(
+            url.href,
+            {
+              method: "POST",
+              headers: {
+                Authorization: "Bearer " + secretObj.secretToken,
+                "Content-Type": "application/json",
+                "Idempotency-Key": reference,
+              },
+              body: JSON.stringify(payload),
+            },
+            false,
+          ),
+        );
+        if (receipt.reference === reference && receipt.company === conn.externalOrgId) {
+          pushStatus = "PUSHED_LIVE";
+          externalRef = receipt.id;
+        }
+      } catch {
+        /* Keep reservation for manual investigation. */
       }
     } else {
       // ZOHO_BOOKS Journal JSON
@@ -344,7 +574,11 @@ export class ConnectorsService {
       payloadPreview = zohoJournal;
 
       if (dto.livePush && secretObj.secretToken && conn.externalOrgId) {
-        await reserve([conn.externalOrgId, zohoJournal.line_items]);
+        const digest = signature(
+          acc.entries.map((e) => ({ account: String(ids[e.ledger]), paisa: e.amountPaisa })),
+        );
+        await reserve([conn.externalOrgId, zohoJournal.line_items], digest);
+        zohoJournal.reference_number = verification!.reference;
         try {
           const baseUrl = "https://www.zohoapis.in/books/v3/journals";
           const resp = await fetch(
@@ -362,10 +596,10 @@ export class ConnectorsService {
           );
           if (resp.ok) {
             const json = (await resp.json().catch(() => ({}))) as {
-              journal?: { journal_id?: string };
+              code?:number;journal?: { journal_id?: string };
             };
             pushStatus = "PUSHED_LIVE";
-            if (!json.journal?.journal_id) throw new Error("Missing journal receipt");
+            if (json.code!==0||!json.journal?.journal_id||!/^\d+$/.test(json.journal.journal_id)) throw new Error("Missing journal receipt");
             externalRef = json.journal.journal_id;
           }
         } catch {
@@ -406,6 +640,7 @@ export class ConnectorsService {
       syncType: dto.voucherMode === "RECOVERY_REVERSAL" ? "RECOVERY_PUSH" : "VOUCHER_PUSH",
       recordsAffected,
       status: pushStatus,
+      verification,
       externalRef,
       payloadSummary: {
         voucherMode: dto.voucherMode,

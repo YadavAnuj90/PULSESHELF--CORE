@@ -197,6 +197,99 @@ describe("Plan 08 market", () => {
     expect((await get("profitability/ad-guardrails")).body.summary.cumulativeSavedInr).toBe(37.66);
     delete process.env.MARKET_FEEDS_JSON;
   });
+  it("maps scoped observations, estimates profitable stock gaps and expires stale data", () => {
+    const ctx = {
+      organizationId: org,
+      actor: "test",
+      authorId: "tester",
+      source: "authorised file",
+      signed: false,
+    };
+    const events = append(
+      [],
+      data("shelf", [shelf(50, "8"), shelf(26, "4"), shelf(2, "0"), rival].join("\n")),
+      ctx,
+    );
+    for (const [kind, line] of [
+      ["geo", ago(1) + ",Minutes,Pune,411001,FC1,18.52,73.85"],
+      ["economics", ago(1) + "," + place + ",80.50,60"],
+      ["promotion", ago(0.5) + "," + place + ",P2,Weekend offer," + ago(-12)],
+    ] as const)
+      events.push(...append(events, data(kind, line), ctx));
+    const d = report(events, now);
+    expect(d.coverage[0]).toMatchObject({
+      known: 2,
+      inStock: 1,
+      latitude: 18.52,
+      longitude: 73.85,
+    });
+    expect(d.growth[0]).toMatchObject({
+      days: 3,
+      demand: 28,
+      units: 28,
+      margin: 2050,
+      contribution: 57400,
+      action: "Restore availability",
+    });
+    expect(d.benchmarks[0].rival).toMatchObject({ items: 1, available: 100, discount: 10 });
+    expect(d.offers[0].active).toBe(true);
+    const stale = report(events, now + 25 * hour);
+    expect(stale.growth).toHaveLength(0);
+    expect(stale.coverage[0].known).toBe(0);
+    expect(stale.health.every((x) => !x.fresh)).toBe(true);
+    expect(stale.offers[0].active).toBe(false);
+    expect(() =>
+      append(events, data("geo", ago(0) + ",Minutes,Pune,411001,FC1,91,75"), ctx),
+    ).toThrow();
+    const unserved = report(append([], data("shelf", rival), ctx), now);
+    expect(unserved.growth[0]).toMatchObject({
+      action: "Investigate marketplace",
+      demand: null,
+      contribution: null,
+      stock: null,
+    });
+  });
+
+  it("checks provider scope and expiry and attributes holdout sales against matched spend", async () => {
+    const config = {
+      secret,
+      source: "Panel",
+      licenseRef: "licensed-14",
+      platforms: ["Minutes"],
+      expiresAt: ago(-48),
+    };
+    const configure = (expiresAt: string) =>
+      (process.env.MARKET_FEEDS_JSON = JSON.stringify({ [org]: { ...config, expiresAt } }));
+    try {
+      const payload = data("ads", ads.replace("CAMP", "STUDY14"));
+      configure(ago(1));
+      await send(payload, 401);
+      configure(ago(-48));
+      await send(data("ads", payload.csv.split("\n")[1].replace("Minutes", "Blinkit")), 400);
+      await send(payload);
+      const line = ago(1) + "," + place + ",STUDY14,TRIAL,100,50,500,300";
+      await send(data("lift", line.replace(",50,", ",0,")), 400);
+      await send(data("lift", line));
+      await send(data("lift", line), 400);
+      const d = await read();
+      expect(d.studies[0]).toMatchObject({
+        baseline: 60000,
+        incremental: -10000,
+        spend: 20000,
+        iroas: -0.5,
+      });
+      expect(d.license.reference).toBe(config.licenseRef);
+      expect(JSON.stringify(d)).not.toContain(secret);
+      expect(d.campaigns.find((x: any) => x.campaign === "STUDY14")).toMatchObject({
+        flaggedSpend: 20000,
+        marginPct: -12.5,
+        headroom: 30000,
+      });
+    } finally {
+      delete process.env.MARKET_FEEDS_JSON;
+    }
+  });
+
   it("fails closed on missing telemetry and invalid signed observations", async () => {
     const provider = process.env.PINCODE_TELEMETRY_API_URL;
     delete process.env.PINCODE_TELEMETRY_API_URL;

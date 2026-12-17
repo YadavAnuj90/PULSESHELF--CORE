@@ -1,0 +1,12 @@
+Enterprise API deployments
+
+Run node scripts/enterprise-deployment.cjs to render Kubernetes JSON. Set TENANT_NAMESPACE, PLATFORM_TIER (Shared or Dedicated), PLATFORM_REGION (ap-south-1 or ap-south-2) and API_IMAGE pinned by sha256 digest. Review the generated list before applying. The generator does not contact a cluster.
+
+Create the namespace and pulseshelf-runtime secret separately. Dedicated installations need separate Mongo replica sets, Redis, object buckets, signing keys, restricted onboarding and hostnames per customer. Use two or more zones. Restrict ingress to the TLS gateway and outbound access to approved services. Configure the frontend BACKEND_URL for that installation. Verify the actual locations of databases, queues, object storage, logs, email processing and backups before accepting residency requests. Region selection only constrains API node placement and S3 region configuration.
+
+Set PLATFORM_WEBHOOK_URLS to a comma-separated list of exact trusted HTTPS destinations with no query, credentials or fragment. Enable PLATFORM_WORKER=on to poll once per minute. Multiple replicas can deliver duplicate snapshots. Consumers must verify timestamp and signature and deduplicate event IDs. Monitor failures and rotate subscriptions if keys change.
+
+Track service objectives against external probes of /api/health/status and compare with the requested availability. Requests in the hub do not change contracts or infrastructure.
+
+Use ops/backup-cronjob.yaml in the same namespace with a pinned image, separate backup key, encrypted archive storage and schedule satisfying the requested recovery point. Review the suspended job before enabling. Pair with object versioning and database point-in-time recovery for tighter objectives. Monitor age of the last successful archive. Keep vault encryption keys separately recoverable.
+Run npm run recovery:drill in a test environment. During recovery, quiesce writes, preserve the source and select the newest verified archive. Set RESTORE_URI to a new empty isolated database and supply BACKUP_KEY. Run node scripts/recovery.cjs restore <archive>. Restore object versions, validate counts, indexes, journal balances, key access and webhook state before routing traffic. Keep workers paused until validation. Record downtime and recovered timestamp against requested targets. Roll back routing before reopening writes if validation fails.

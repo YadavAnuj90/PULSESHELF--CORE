@@ -217,7 +217,7 @@ export async function* documents(
           files: z.array(
             z.object({
               name: z.string().min(1).max(180),
-              docType: z.enum(documentTypes),
+              docType: z.enum(documentTypes).optional(),
               contentBase64: z.string(),
               sheetName: z.string().optional(),
             }),
@@ -230,7 +230,7 @@ export async function* documents(
         yield {
           platform,
           name: f.name,
-          docType: f.docType,
+          docType: f.docType ?? classify(f.name, ""),
           bytes: decode(f.contentBase64),
           sheetName: f.sheetName,
         };

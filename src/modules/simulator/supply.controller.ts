@@ -1,7 +1,12 @@
-import { Body, Controller, Get, Post, UseGuards, ConflictException } from "@nestjs/common";
+import { planning, scenario } from "./planning";
+import { Body, Query, Controller, Get, Post, UseGuards, ConflictException } from "@nestjs/common";
 import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
-import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import {
+  ApiAuthSecurity,
+  ApiValidationError,
+  ApiZodBody,
+} from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
@@ -42,8 +47,28 @@ export class SupplyController {
     );
     return { d, role };
   }
+  @Get("planning")
+  @ApiOperation({
+    summary: "Forecast demand, simulate replenishment and compare supply performance",
+  })
+  @ApiOkResponse({
+    description: "Read-only recommendations and finance-authorized estimates in paise",
+  })
+  async planningView(@CurrentUser() u: User, @Query() query: unknown) {
+    const params = scenario.safeParse(query);
+    check(params.success, "Check horizon, lead delay, demand and carrying rate");
+    return this.db.readSnapshot(async () => {
+      const { d, role } = await this.read(u);
+      const stores = await this.db.findMany("darkStoreStocks", {
+        organizationId: u.activeOrganizationId,
+      });
+      return planning(d, stores, role === "founder" || role === "ca", params.data);
+    });
+  }
   @Get()
-  @ApiOperation({ summary: "Load supply desk PO/ASN/FEFO/DRR report (costs masked for ops/agency_buyer)" })
+  @ApiOperation({
+    summary: "Load supply desk PO/ASN/FEFO/DRR report (costs masked for ops/agency_buyer)",
+  })
   @ApiOkResponse({ description: "Live supply desk state." })
   async view(@CurrentUser() u: User) {
     return this.db.runTransaction(async () => {
@@ -52,7 +77,10 @@ export class SupplyController {
     });
   }
   @Post()
-  @ApiOperation({ summary: "Execute optimistic-locked supply command (accept/reserve/inspect/dispatch/receive/rtv/recall/plan)" })
+  @ApiOperation({
+    summary:
+      "Execute optimistic-locked supply command (accept/reserve/inspect/dispatch/receive/rtv/recall/plan)",
+  })
   @ApiZodBody(SupplyWriteSchema)
   @ApiOkResponse({ description: "Supply event persisted and FEFO lot quantities updated." })
   @ApiValidationError()

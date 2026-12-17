@@ -3,6 +3,7 @@ import { APP_INTERCEPTOR } from "@nestjs/core";
 import { CogsMaskingInterceptor } from "./common/interceptors/cogs-masking.interceptor";
 import { DatabaseModule } from "./database/database.module";
 import { AuditModule } from "./modules/audit/audit.module";
+import { AiIntelligenceModule } from "./modules/ai-intelligence/ai-intelligence.module";
 import { AuthModule } from "./modules/auth/auth.module";
 import { BillingModule } from "./modules/billing/billing.module";
 import { ConnectorsModule } from "./modules/connectors/connectors.module";
@@ -46,6 +47,7 @@ import { WorkspaceModule } from "./modules/workspace/workspace.module";
     ConnectorsModule,
     ScannerModule,
     LeadsModule,
+    AiIntelligenceModule,
   ],
   providers: [
     {

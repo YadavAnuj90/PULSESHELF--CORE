@@ -173,7 +173,7 @@ export function parseSource(csv: string, platform: QCommPlatform, batch: string)
           "category",
           "amount",
           "qty",
-          "lineId",
+          "lineId","gstin",
           ...charges,
         ].includes(k),
     )
@@ -191,8 +191,10 @@ export function parseSource(csv: string, platform: QCommPlatform, batch: string)
       !["Invoice", "ERP", "Charges"].includes(kind)
     )
       invalid();
+    const gstin=raw.gstin?.trim().toUpperCase();
+    if(gstin&&!/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]$/.test(gstin))invalid();
     const key = JSON.stringify([
-      kind,
+      kind,gstin,
       platform,
       ref.trim(),
       po.trim(),

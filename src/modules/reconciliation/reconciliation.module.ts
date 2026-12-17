@@ -1,3 +1,4 @@
+import { RevenueController } from "./revenue.controller";
 import { ClaimsController, ClaimEventsController } from "./claims.controller";
 import { ClaimsService } from "./claims.service";
 import { InvestigationController } from "./investigation.controller";
@@ -11,12 +12,13 @@ import { ReconciliationService } from "./reconciliation.service";
 @Module({
   imports:[NotificationsModule],
   controllers: [CentreController,
+    RevenueController,
     ClaimsController,
     ClaimEventsController,
     InvestigationController,
     ReconciliationController,
   ],
   providers: [CentreService,ClaimsService, ReconciliationService, EvidenceService],
-  exports: [ReconciliationService],
+  exports: [ClaimsService,ReconciliationService],
 })
 export class ReconciliationModule {}

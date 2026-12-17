@@ -5,6 +5,7 @@ import {
   UnauthorizedException,
 } from "@nestjs/common";
 import * as crypto from "node:crypto";
+import { gateway, manageRenewal, openMandate, renewalEvent } from "./renewals";
 import PDFDocument from "pdfkit";
 import { ENV } from "../../config/env.config";
 import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
@@ -13,45 +14,8 @@ import type { Organization, SubscriptionInvoice, User } from "../../database/dat
 import { AuditService } from "../audit/audit.service";
 import type { SubscribePlanDto, VerifyRazorpayPaymentDto } from "./dto/billing.dto";
 
-export const PLAN_CATALOG: Record<
-  Organization["plan"],
-  {
-    monthly: number;
-    annual: number;
-    label: string;
-    maxBrands: number;
-    maxSkus: number;
-  }
-> = {
-  pilot: {
-    monthly: 0,
-    annual: 0,
-    label: "14-Day Pilot",
-    maxBrands: 2,
-    maxSkus: 150,
-  },
-  growth: {
-    monthly: 14999,
-    annual: 11999,
-    label: "Growth Brand",
-    maxBrands: 1,
-    maxSkus: 100,
-  },
-  scale: {
-    monthly: 24999,
-    annual: 19999,
-    label: "Scale Command",
-    maxBrands: 1,
-    maxSkus: 500,
-  },
-  partner: {
-    monthly: 39999,
-    annual: 31999,
-    label: "Agency & CA Partner",
-    maxBrands: 20,
-    maxSkus: 2500,
-  },
-};
+import { PLAN_CATALOG } from "./catalog";
+export { PLAN_CATALOG } from "./catalog";
 
 function renewal(cycle: string, existing?: string) {
   const t = new Date(Math.max(Date.now(), Date.parse(existing || "") || 0));
@@ -74,8 +38,15 @@ export class BillingService {
     private readonly audit: AuditService,
   ) {}
 
+  renew(user: User, raw: unknown) {
+    return manageRenewal(this.db, user, raw);
+  }
   get razorpayLiveEnabled(): boolean {
-    return Boolean(ENV.razorpayKeyId && ENV.razorpayKeySecret);
+    return Boolean(
+      ENV.razorpayKeyId &&
+      ENV.razorpayKeySecret &&
+      (ENV.nodeEnv !== "production" || ENV.razorpayKeyId.startsWith("rzp_live_")),
+    );
   }
 
   async getBillingStatus(user: User) {
@@ -131,10 +102,9 @@ export class BillingService {
     if (!org) throw new NotFoundException("Workspace not found.");
 
     const { baseAmountInr, gstAmountInr, totalAmountInr } = this.computePricing(dto);
-    const existingCount = await this.db.count("subscriptionInvoices", {
-      organizationId: org.id,
-    });
-    const invoiceNumber = `PS-GST-2026-${String(existingCount + 101)}`;
+    if (openMandate(org))
+      throw new BadRequestException("Manage your existing mandate in Customer success");
+    const invoiceNumber = "PS" + randomToken(7).toUpperCase();
     const gstinUpper = dto.gstin ? dto.gstin.toUpperCase() : org.gstin;
 
     if (process.env.NODE_ENV === "production" && !this.razorpayLiveEnabled)
@@ -251,6 +221,17 @@ export class BillingService {
       throw new UnauthorizedException("Invalid Razorpay payment HMAC signature.");
     }
 
+    if (this.razorpayLiveEnabled) {
+      const p = await gateway("payments/" + encodeURIComponent(dto.razorpayPaymentId));
+      if (
+        p.status !== "captured" ||
+        p.id !== dto.razorpayPaymentId ||
+        p.order_id !== inv.razorpayOrderId ||
+        p.currency !== "INR" ||
+        p.amount !== inv.totalAmountInr * 100
+      )
+        throw new BadRequestException("Payment capture not confirmed");
+    }
     const now = new Date().toISOString();
     const updatedInvoice = await this.db.runTransaction(async () => {
       await this.db.lockFinance(inv.organizationId);
@@ -263,6 +244,7 @@ export class BillingService {
         {
           status: "PAID",
           razorpayPaymentId: dto.razorpayPaymentId,
+          liveCapture: ENV.nodeEnv === "production" && ENV.razorpayKeyId.startsWith("rzp_live_"),
           paidAt: now,
         },
       );
@@ -327,6 +309,15 @@ export class BillingService {
         : 0;
 
     const event = String(payload.event ?? "");
+    if (
+      /^subscription\.(charged|halted|pending|cancelled|completed|expired|authenticated|activated|resumed)$/.test(
+        event,
+      )
+    ) {
+      if (!signatureHeader || !(process.env.RAZORPAY_WEBHOOK_SECRET || ENV.razorpayWebhookSecret))
+        throw new UnauthorizedException("Signed subscription event required");
+      return renewalEvent(this.db, payload);
+    }
     if (event !== "payment.captured" && event !== "order.paid" && event !== "payment.failed") {
       return { ok: true, ignored: true, event, eventId: resolvedEventId };
     }
@@ -359,6 +350,29 @@ export class BillingService {
       return { ok: true, matched: false, orderId, eventId: resolvedEventId };
     }
 
+    if ((this.razorpayLiveEnabled || ENV.nodeEnv === "production") && event !== "payment.failed") {
+      const payment = (
+        payload.payload as {
+          payment?: {
+            entity?: {
+              status: string;
+              currency: string;
+              amount: number;
+              id: string;
+              order_id: string;
+            };
+          };
+        }
+      )?.payment?.entity;
+      if (
+        !payment?.id ||
+        payment.status !== "captured" ||
+        payment.currency !== "INR" ||
+        payment.order_id !== orderId ||
+        payment.amount !== inv.totalAmountInr * 100
+      )
+        throw new BadRequestException("Payment capture mismatch");
+    }
     return this.db.runTransaction(async () => {
       await this.db.lockFinance(inv.organizationId);
       const latest = await this.db.findOne("subscriptionInvoices", { id: inv.id });
@@ -431,6 +445,7 @@ export class BillingService {
           {
             status: "PAID",
             razorpayPaymentId: paymentId,
+            liveCapture: ENV.nodeEnv === "production" && ENV.razorpayKeyId.startsWith("rzp_live_"),
             paidAt: now,
           },
         );
@@ -530,8 +545,18 @@ export class BillingService {
     ]);
     if (!inv) throw new NotFoundException("Tax invoice not found.");
 
+    if (inv.status !== "PAID")
+      throw new BadRequestException("Only paid invoices may be downloaded");
+    const supplier = process.env.BILLING_SUPPLIER_NAME,
+      registration = process.env.BILLING_SUPPLIER_GSTIN;
+    if (
+      ENV.nodeEnv === "production" &&
+      (!supplier || !registration || !/^\d{2}[A-Z0-9]{13}$/.test(registration))
+    )
+      throw new BadRequestException("Configure supplier invoice details");
     const buyerGstin = inv.gstin || org?.gstin || "";
-    const isInterState = buyerGstin.length >= 2 && buyerGstin.slice(0, 2) !== "27";
+    const isInterState =
+      buyerGstin.length >= 2 && buyerGstin.slice(0, 2) !== (registration?.slice(0, 2) ?? "27");
     const cgst = isInterState ? 0 : Math.floor(inv.gstAmountInr / 2);
     const sgst = isInterState ? 0 : inv.gstAmountInr - cgst;
     const igst = isInterState ? inv.gstAmountInr : 0;
@@ -561,10 +586,13 @@ export class BillingService {
         .font("Helvetica-Bold")
         .fontSize(11)
         .text("Supplier Details", 48, 112);
-      doc.font("Helvetica").fontSize(9.5).text("PulseShelf Financial Systems Pvt. Ltd.", 48, 128);
-      doc.text("GSTIN: 27AAACP9921H1Z4 · Mumbai, Maharashtra (State Code: 27)", 48, 142);
+      doc
+        .font("Helvetica")
+        .fontSize(9.5)
+        .text(supplier || "PulseShelf - test invoice", 48, 128);
+      doc.text("GSTIN: " + (registration || "Not configured"), 48, 142);
 
-      doc.font("Helvetica-Bold").fontSize(11).text("Billed To (18% GST Input Tax Credit)", 48, 174);
+      doc.font("Helvetica-Bold").fontSize(11).text("Billed To", 48, 174);
       doc
         .font("Helvetica")
         .fontSize(9.5)
@@ -585,8 +613,8 @@ export class BillingService {
         ...(isInterState
           ? [[`IGST @ 18% (Inter-State Place of Supply)`, formatInrPlain(igst)]]
           : [
-              [`CGST @ 9% (Maharashtra State Supply)`, formatInrPlain(cgst)],
-              [`SGST @ 9% (Maharashtra State Supply)`, formatInrPlain(sgst)],
+              [`CGST @ 9% (Intra-state supply)`, formatInrPlain(cgst)],
+              [`SGST @ 9% (Intra-state supply)`, formatInrPlain(sgst)],
             ]),
         [`Total Payable (INR incl. 18% GST)`, formatInrPlain(inv.totalAmountInr)],
       ];
@@ -602,12 +630,9 @@ export class BillingService {
         .font("Helvetica")
         .fontSize(8.5)
         .fillColor("#6b7280")
-        .text(
-          "Computer-generated GST Tax Invoice eligible for Input Tax Credit under SAC 998314 subject to GSTR-2B reflection.",
-          48,
-          740,
-          { width: 499 },
-        );
+        .text("Computer-generated invoice. Contact the billing team for corrections.", 48, 740, {
+          width: 499,
+        });
       doc.end();
     });
 

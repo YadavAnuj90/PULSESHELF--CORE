@@ -53,6 +53,7 @@ export function buildSwaggerDocument(app: INestApplication): OpenAPIObject {
     .addTag("Reconciliation", "3-Way PO/GRN/Payout matching, append-only ledger allocations, Proof ZIPs, .EML claims, Bank UTR matching & Tally XML")
     .addTag("Claims", "Versioned claim workflow, Maker-Checker sign-offs, proof zip downloads, and signed claim webhook events")
     .addTag("Actions", "FinOps Action Centre rules, AI/deterministic Q&A, document OCR analysis, and task execution")
+    .addTag("AI Intelligence", "PLAN 13 — AI Finance Copilot, Predictive Models, Agreement Intelligence, Human-Controlled Automation & Accuracy Evaluation")
     .addTag("Investigations", "Commercial agreement PDF extraction, investigation draft versioning, and line-level dispute matching")
     .addTag("Tax & Statutory", "GSTR-2B (18% ITC), GSTR-8 (Sec 52 TCS), Form 26AS (194-O TDS), period locking, and 5-sheet CA Excel workbook")
     .addTag("Finance Desk", "Append-only live accounting event ledger and statutory return period reporting")

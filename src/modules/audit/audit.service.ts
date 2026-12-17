@@ -48,39 +48,43 @@ export class AuditService {
     resourceId?: string;
     details?: Record<string, unknown>;
   }): Promise<AuditLog> {
-    const [latest] = await this.db.findMany(
-      "auditLogs",
-      { organizationId: input.organizationId },
-      { sort: { createdAt: -1 }, limit: 1 }
-    );
-    const prevHash = latest?.entryHash ?? "GENESIS";
-    const createdAt = new Date().toISOString();
+    return this.db.runTransaction(async()=>{
+      await this.db.lockAudit(input.organizationId);
+      const [latest] = await this.db.findMany(
+        "auditLogs",
+        { organizationId: input.organizationId },
+        { sort: { createdAt: -1 }, limit: 1 }
+      );
+      const prevHash = latest?.entryHash ?? "GENESIS";
+      // Two events in the same command may have the same wall-clock millisecond.
+      const createdAt = new Date(Math.max(Date.now(),latest ? Date.parse(latest.createdAt)+1 : 0)).toISOString();
 
-    const base = {
-      organizationId: input.organizationId,
-      actorUserId: input.actor.id,
-      action: input.action,
-      createdAt,
-      ...(input.details ? { details: input.details } : {}),
-    };
-    const entryHash = computeAuditHash(base, prevHash);
+      const base = {
+        organizationId: input.organizationId,
+        actorUserId: input.actor.id,
+        action: input.action,
+        createdAt,
+        ...(input.details ? { details: input.details } : {}),
+      };
+      const entryHash = computeAuditHash(base, prevHash);
 
-    const entry: AuditLog = {
-      id: `aud_${randomToken(8)}`,
-      organizationId: input.organizationId,
-      actorUserId: input.actor.id,
-      actorEmail: input.actor.email,
-      actorRole: input.actor.role,
-      action: input.action,
-      resourceType: input.resourceType,
-      ...(input.resourceId ? { resourceId: input.resourceId } : {}),
-      ...(input.details ? { details: input.details } : {}),
-      prevHash,
-      entryHash,
-      createdAt,
-    };
-    await this.db.insertOne("auditLogs", entry, { prepend: true });
-    return entry;
+      const entry: AuditLog = {
+        id: `aud_${randomToken(8)}`,
+        organizationId: input.organizationId,
+        actorUserId: input.actor.id,
+        actorEmail: input.actor.email,
+        actorRole: input.actor.role,
+        action: input.action,
+        resourceType: input.resourceType,
+        ...(input.resourceId ? { resourceId: input.resourceId } : {}),
+        ...(input.details ? { details: input.details } : {}),
+        prevHash,
+        entryHash,
+        createdAt,
+      };
+      await this.db.insertOne("auditLogs", entry, { prepend: true });
+      return entry;
+    });
   }
 
   async verifyAuditChain(organizationId: string): Promise<{
@@ -94,13 +98,20 @@ export class AuditService {
       { sort: { createdAt: 1 } }
     );
 
-    // Entries are prepended on insert; if two entries share the exact same ms timestamp,
-    // reverse ties so chronological order matches insertion order.
+    // Legacy timestamps may tie. Resolve ties by predecessor, while retaining
+    // timestamp order and checking every stored hash below.
     let expectedPrevHash = "GENESIS";
     let checkedCount = 0;
 
-    for (const log of allLogs) {
-      if (!log.entryHash) continue;
+    const hashed=allLogs.filter(log=>log.entryHash);
+    for (let i=0;i<hashed.length;i++) {
+      for(let j=i+1;j<hashed.length && hashed[j].createdAt===hashed[i].createdAt;j++){
+        if(hashed[j].prevHash===expectedPrevHash){
+          [hashed[i],hashed[j]]=[hashed[j],hashed[i]];
+          break;
+        }
+      }
+      const log=hashed[i];
       checkedCount++;
       const actualPrev = log.prevHash ?? "GENESIS";
       const expectedEntryHash = computeAuditHash(log, actualPrev);

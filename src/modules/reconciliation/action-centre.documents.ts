@@ -1,6 +1,6 @@
 import { z } from "zod";
 import Papa from "papaparse";
-import pdfParse from "pdf-parse";
+import { pdfPages, ocrPages } from "../ingestion/pages";
 import { createHash } from "node:crypto";
 import { check, norm } from "../tax/finance";
 import { extract, platforms } from "./intelligence";
@@ -64,12 +64,15 @@ export async function analyze(input: z.infer<typeof upload>, skus: SkuMaster[]) 
     "Use TXT, CSV, PDF, PNG or JPEG up to 1.3 MB",
   );
   const hash = createHash("sha256").update(buffer).digest("hex");
+  let pages: string[] = [],
+    lowConfidence = false;
   let source = "Text",
     body = "";
   if (ext === "pdf") {
     check(buffer.subarray(0, 5).toString() === "%PDF-", "Invalid PDF");
     try {
-      body = (await pdfParse(buffer)).text;
+      pages = await pdfPages(buffer);
+      body = pages.join("\n");
       source = "PDF text";
     } catch {
       body = "";
@@ -102,11 +105,10 @@ export async function analyze(input: z.infer<typeof upload>, skus: SkuMaster[]) 
       },
       false,
     ).catch(() => null);
-    check(
-      result && typeof result === "object" && "text" in result && typeof result.text === "string",
-      "No OCR text returned",
-    );
-    body = result.text;
+    const decoded = ocrPages(result);
+    pages = decoded.map((p) => p.text);
+    lowConfidence = decoded.some((p) => (p.confidence ?? 1) < 0.9);
+    body = pages.join("\n");
     source = "OCR";
   }
   check(
@@ -139,21 +141,26 @@ export async function analyze(input: z.infer<typeof upload>, skus: SkuMaster[]) 
     });
     rows = parsed.data.map((a) => Object.fromEntries(columns.map((k, i) => [k, a[i].trim()])));
   } else {
-    rows = [
-      {
-        invoice: pick(body, /\b(?:invoice|bill)\s*(?:number|id|no\.?|#)\s*[:#-]?\s*([\w/-]+)/i),
-        po: pick(body, /\b(?:po|purchase order)\b\s*(?:number|no\.?|#)?\s*[:#-]?\s*([\w/-]+)/i),
-        sku: pick(body, /\b(?:SKU|item code|EAN)\s*[:#-]?\s*([\w/-]+)/i),
-        qty: pick(body, /\b(?:qty|quantity)\s*[:#-]?\s*(\d+)/i),
-        amount: pick(
-          body,
-          /(?:grand total|invoice amount|total amount|amount due)\s*[:=-]?\s*(?:INR|₹|Rs\.?)?\s*([\d,.]+)/i,
-        ).replace(/,/g, ""),
-        date: pick(body, /(?:date)\s*[:=-]?\s*(\d{4}-\d\d-\d\d|\d\d[/-]\d\d[/-]\d{4})/i),
-        gstin: pick(body, /\bGSTIN\s*[:=-]?\s*(\w{15})/i),
-      },
-    ];
-    if ((body.match(/\b(?:sku|item code)\s*[:#-]/gi) ?? []).length > 1)
+    if (lowConfidence) issues.push("Low OCR confidence. Check the source image.");
+    const separate =
+      pages.length > 1 && pages.every((p) => /\b(?:invoice|bill)\s*(?:number|id|no\.?|#)/i.test(p));
+    if (pages.length > 1)
+      issues.push(
+        "Review all " + pages.length + " pages. Verify invoice totals and repeated headers.",
+      );
+    rows = (separate ? pages : [body]).map((body) => ({
+      invoice: pick(body, /\b(?:invoice|bill)\s*(?:number|id|no\.?|#)\s*[:#-]?\s*([\w/-]+)/i),
+      po: pick(body, /\b(?:po|purchase order)\b\s*(?:number|no\.?|#)?\s*[:#-]?\s*([\w/-]+)/i),
+      sku: pick(body, /\b(?:SKU|item code|EAN)\s*[:#-]?\s*([\w/-]+)/i),
+      qty: pick(body, /\b(?:qty|quantity)\s*[:#-]?\s*(\d+)/i),
+      amount: pick(
+        body,
+        /(?:grand total|invoice amount|total amount|amount due)\s*[:=-]?\s*(?:INR|₹|Rs\.?)?\s*([\d,.]+)/i,
+      ).replace(/,/g, ""),
+      date: pick(body, /(?:date)\s*[:=-]?\s*(\d{4}-\d\d-\d\d|\d\d[/-]\d\d[/-]\d{4})/i),
+      gstin: pick(body, /\bGSTIN\s*[:=-]?\s*(\w{15})/i),
+    }));
+    if ((body.match(/\b(?:sku|item code)\s*[:#-]/gi) ?? []).length > rows.length)
       issues.push("Multiple products detected. Verify each line against the source or upload CSV.");
   }
   const sample = ext === "csv" ? Object.values(mapping).join(" ") : body;

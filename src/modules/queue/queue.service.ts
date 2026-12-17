@@ -2,7 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
 import { Queue, UnrecoverableError } from "bullmq";
 import IORedis from "ioredis";
 import { ENV } from "../../config/env.config";
-import { randomToken,sha256Hex } from "../../common/utils/crypto.util";
+import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
 import { TerminalIngestionError } from "../../common/utils/file-validation.util";
 import { DatabaseService } from "../../database/database.service";
 import type { BackgroundJob } from "../../database/database.types";
@@ -15,7 +15,7 @@ function isTerminalError(err: unknown): boolean {
     err &&
       typeof err === "object" &&
       "isTerminal" in err &&
-      (err as { isTerminal?: boolean }).isTerminal === true
+      (err as { isTerminal?: boolean }).isTerminal === true,
   );
 }
 
@@ -54,12 +54,26 @@ export class QueueService implements OnModuleDestroy {
         this.logger.log("BullMQ + Redis job queue & DLQ initialized.");
       } catch (err) {
         this.logger.warn(
-          `Redis unavailable (${(err as Error).message}). Using in-memory async worker.`
+          `Redis unavailable (${(err as Error).message}). Using in-memory async worker.`,
         );
       }
     } else {
       this.logger.log("Using in-memory async job queue (zero Redis required locally).");
     }
+  }
+
+  async scheduleFinancialCheck(organizationId: string, day: string) {
+    if (!this.bullQueue || !this.db.driverInfo.mongoConnected)
+      throw new Error("Distributed financial checks need MongoDB and BullMQ");
+    await this.bullQueue.add(
+      "financial-check",
+      { organizationId, day },
+      {
+        jobId: "check-" + sha256Hex(organizationId + "-" + day),
+        attempts: 3,
+        backoff: { type: "exponential", delay: 30000 },
+      },
+    );
   }
 
   async onModuleDestroy() {
@@ -73,31 +87,28 @@ export class QueueService implements OnModuleDestroy {
     type: BackgroundJob["type"],
     payload: Record<string, unknown>,
     processor: () => Promise<T>,
-    opts?: { maxAttempts?: number; jobId?: string }
+    opts?: { maxAttempts?: number; jobId?: string },
   ): Promise<{ job: BackgroundJob; result: T }> {
-    const dedupeKey=opts?.jobId?.trim()?JSON.stringify([organizationId,type,opts.jobId.trim()]):undefined;
+    const dedupeKey = opts?.jobId?.trim()
+      ? JSON.stringify([organizationId, type, opts.jobId.trim()])
+      : undefined;
     if (dedupeKey) {
       const active = this.inFlightJobs.get(dedupeKey);
       if (active) {
-        this.logger.log(
-          `Coalescing concurrent duplicate job for dedupeKey="${dedupeKey}".`
-        );
+        this.logger.log(`Coalescing concurrent duplicate job for dedupeKey="${dedupeKey}".`);
         return (await active) as { job: BackgroundJob; result: T };
       }
     }
 
-    const execPromise = this.executeJobInternal(
-      organizationId,
-      type,
-      payload,
-      processor,
-      { maxAttempts: opts?.maxAttempts, dedupeKey }
-    );
+    const execPromise = this.executeJobInternal(organizationId, type, payload, processor, {
+      maxAttempts: opts?.maxAttempts,
+      dedupeKey,
+    });
 
     if (dedupeKey) {
       this.inFlightJobs.set(
         dedupeKey,
-        execPromise as Promise<{ job: BackgroundJob; result: Record<string, unknown> }>
+        execPromise as Promise<{ job: BackgroundJob; result: Record<string, unknown> }>,
       );
     }
 
@@ -115,7 +126,7 @@ export class QueueService implements OnModuleDestroy {
     type: BackgroundJob["type"],
     payload: Record<string, unknown>,
     processor: () => Promise<T>,
-    opts?: { maxAttempts?: number; dedupeKey?: string }
+    opts?: { maxAttempts?: number; dedupeKey?: string },
   ): Promise<{ job: BackgroundJob; result: T }> {
     const maxAttempts = opts?.maxAttempts ?? 2;
     const now = new Date().toISOString();
@@ -141,7 +152,7 @@ export class QueueService implements OnModuleDestroy {
         .add(
           type,
           { jobId: job.id, organizationId, ...payload },
-          opts?.dedupeKey ? { jobId: sha256Hex(opts.dedupeKey) } : undefined
+          opts?.dedupeKey ? { jobId: sha256Hex(opts.dedupeKey) } : undefined,
         )
         .catch(() => {
           // Graceful fallback when Redis isn't reachable at runtime
@@ -171,13 +182,13 @@ export class QueueService implements OnModuleDestroy {
         if (isTerminalError(err)) {
           errorCategory = "TERMINAL";
           this.logger.warn(
-            `Job ${job.id} (${type}) hit TERMINAL error on attempt ${attempt}: ${lastErr.message}. Skipping retries.`
+            `Job ${job.id} (${type}) hit TERMINAL error on attempt ${attempt}: ${lastErr.message}. Skipping retries.`,
           );
           break;
         }
         if (attempt < maxAttempts) {
           this.logger.warn(
-            `Job ${job.id} (${type}) attempt ${attempt}/${maxAttempts} failed (${lastErr.message}). Retrying...`
+            `Job ${job.id} (${type}) attempt ${attempt}/${maxAttempts} failed (${lastErr.message}). Retrying...`,
           );
         }
       }
@@ -207,10 +218,7 @@ export class QueueService implements OnModuleDestroy {
     throw lastErr ?? new Error("Job execution failed");
   }
 
-  async getJob(
-    jobId: string,
-    organizationId: string
-  ): Promise<BackgroundJob | null> {
+  async getJob(jobId: string, organizationId: string): Promise<BackgroundJob | null> {
     return this.db.findOne("jobs", { id: jobId, organizationId });
   }
 
@@ -219,27 +227,18 @@ export class QueueService implements OnModuleDestroy {
     patch: Partial<
       Pick<
         BackgroundJob,
-        | "status"
-        | "result"
-        | "error"
-        | "errorCategory"
-        | "attempts"
-        | "deadLettered"
+        "status" | "result" | "error" | "errorCategory" | "attempts" | "deadLettered"
       >
-    >
+    >,
   ): Promise<BackgroundJob | null> {
     return this.db.updateOne(
       "jobs",
       { id: jobId },
-      { ...patch, updatedAt: new Date().toISOString() }
+      { ...patch, updatedAt: new Date().toISOString() },
     );
   }
 
   async listJobs(organizationId: string): Promise<BackgroundJob[]> {
-    return this.db.findMany(
-      "jobs",
-      { organizationId },
-      { sort: { createdAt: -1 }, limit: 20 }
-    );
+    return this.db.findMany("jobs", { organizationId }, { sort: { createdAt: -1 }, limit: 20 });
   }
 }

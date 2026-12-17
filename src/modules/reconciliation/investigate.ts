@@ -21,6 +21,7 @@ type Check = {
   unit: "paise" | "units" | "days";
   difference: number;
   flag: boolean;
+  control?: "fee" | "debit" | "delay";
   formula: string;
   source: string;
   clause: string;
@@ -136,6 +137,7 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
       clause = "",
       tolerance = 0,
       excessOnly = false,
+      control?: Check["control"],
     ) => {
       const difference = safe(actual - expected);
       checks.push({
@@ -147,6 +149,7 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
         formula,
         source,
         clause,
+        control,
         flag: (excessOnly ? difference : Math.abs(difference)) > tolerance,
       });
     };
@@ -211,6 +214,7 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
         "",
         0,
         true,
+        "debit",
       );
     const refs = new Set<string>();
     for (const d of debits) {
@@ -301,6 +305,7 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
         "",
         0,
         true,
+        "delay",
       );
     }
     const details = by("Charges");
@@ -312,56 +317,25 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
     for (const d of details.length ? details : payments) {
       const p = choose(d),
         policy = p?.payload.policy;
-      const card = s.rateCards
-        .filter(
-          (r) =>
-            r.platform === platform &&
-            [sku, category, "DEFAULT"].includes(r.categoryOrSku) &&
-            (r.effectiveFrom || "1970-01-01").slice(0, 10) <= d.date &&
-            (!r.effectiveTo || r.effectiveTo.slice(0, 10) >= d.date),
-        )
-        .sort(
-          (a, b) =>
-            [sku, category, "DEFAULT"].indexOf(a.categoryOrSku) -
-              [sku, category, "DEFAULT"].indexOf(b.categoryOrSku) ||
-            (b.effectiveFrom || "").localeCompare(a.effectiveFrom || ""),
-        )[0];
+      const card = effectiveCard(s, platform, sku, category, d.date);
       if (!policy && !card) warnings.push("No applicable agreement or rate card for " + d.date);
       let fees = 0;
       for (const charge of charges) {
         const actual = d.fees?.[charge];
         if (actual === undefined) continue;
         fees = safe(fees + actual);
-        const r = policy?.rules
-          .filter((r) => r.charge === charge && paisa(r.minGross) <= d.gross!)
-          .sort((a, b) => b.priority - a.priority || b.minGross - a.minGross)[0];
-        const basis =
-          r?.basis ||
-          (card && charge === "commission"
-            ? "percent"
-            : card && charge === "handling"
-              ? "perUnit"
-              : undefined);
-        if (!basis) {
+        const term = feeTerm(policy, card, charge, d.gross!);
+        if (!term) {
           if (actual) warnings.push("Unexplained " + charge + " on " + d.ref);
           continue;
         }
-        const value = r
-          ? r.value
-          : charge === "commission"
-            ? card!.commissionPct
-            : card!.handlingFeePerUnitInr;
+        const { basis, value, r } = term;
         const units = d.qty ?? (payments.length === 1 && grn.length ? accepted : undefined);
         if (basis === "perUnit" && units === undefined) {
           warnings.push("Unit count needed for " + charge);
           continue;
         }
-        const expected =
-          basis === "percent"
-            ? prorate(d.gross!, paisa(value), 10000)
-            : basis === "perUnit"
-              ? safe(units! * paisa(value))
-              : paisa(value);
+        const expected = term.calculate(units);
         check(
           (r?.classification || charge) + " · " + d.ref,
           expected,
@@ -376,6 +350,7 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
           r?.clause || "Rate card " + card?.categoryOrSku,
           paisa(policy?.tolerance || 0),
           true,
+          "fee",
         );
       }
       if (d.kind === "Settlement")
@@ -455,4 +430,61 @@ export function investigate(s: Sources, events: Event[], today: string, preview?
     });
   }
   return results;
+}
+
+export function effectiveCard(
+  s: Sources,
+  platform: string,
+  sku: string,
+  category: string,
+  date: string,
+) {
+  return s.rateCards
+    .filter(
+      (r) =>
+        r.platform === platform &&
+        [sku, category, "DEFAULT"].includes(r.categoryOrSku) &&
+        (r.effectiveFrom || "1970-01-01").slice(0, 10) <= date &&
+        (!r.effectiveTo || r.effectiveTo.slice(0, 10) >= date),
+    )
+    .sort(
+      (a, b) =>
+        [sku, category, "DEFAULT"].indexOf(a.categoryOrSku) -
+          [sku, category, "DEFAULT"].indexOf(b.categoryOrSku) ||
+        (b.effectiveFrom || "").localeCompare(a.effectiveFrom || ""),
+    )[0];
+}
+export function feeTerm(
+  policy: Draft["payload"]["policy"] | undefined,
+  card: Sources["rateCards"][number] | undefined,
+  charge: (typeof charges)[number],
+  gross: number,
+) {
+  const r = policy?.rules
+    .filter((r) => r.charge === charge && paisa(r.minGross) <= gross)
+    .sort((a, b) => b.priority - a.priority || b.minGross - a.minGross)[0];
+  const basis =
+    r?.basis ||
+    (card && charge === "commission"
+      ? "percent"
+      : card && charge === "handling"
+        ? "perUnit"
+        : undefined);
+  if (!basis) return;
+  const value = r
+    ? r.value
+    : charge === "commission"
+      ? card!.commissionPct
+      : card!.handlingFeePerUnitInr;
+  return {
+    r,
+    basis,
+    value,
+    calculate: (units?: number) =>
+      basis === "percent"
+        ? prorate(gross, paisa(value), 10000)
+        : basis === "perUnit"
+          ? safe(units! * paisa(value))
+          : paisa(value),
+  };
 }

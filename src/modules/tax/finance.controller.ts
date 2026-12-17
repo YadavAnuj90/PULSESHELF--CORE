@@ -1,7 +1,11 @@
 import { Body, Controller, Get, Post, Query, UseGuards, ConflictException } from "@nestjs/common";
 import { ApiOkResponse, ApiOperation, ApiQuery, ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
-import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import {
+  ApiAuthSecurity,
+  ApiValidationError,
+  ApiZodBody,
+} from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
@@ -26,66 +30,6 @@ const FinanceWriteSchema = z
 @Roles("founder", "ca")
 export class FinanceController {
   constructor(private readonly db: DatabaseService) {}
-  private async sources(organizationId: string): Promise<Sources> {
-    const f = { organizationId };
-    const invoices = (await this.db.findMany("investigations", f)).flatMap(({ payload: p }) =>
-      p.kind === "source"
-        ? p.docs
-            .filter((x) => x.kind === "Invoice")
-            .map((x) => ({
-              id: x.id,
-              platform: norm(x.platform),
-              po: norm(x.po),
-              invoice: norm(x.ref),
-              amount: x.amount,
-              date: x.date,
-            }))
-        : [],
-    );
-    const payouts = (await this.db.findMany("payoutRecords", f)).map((x) => ({
-      id: x.id,
-      platform: norm(x.platform),
-      po: norm(x.poNumber),
-      date: x.payoutDate,
-      amount: paisa(x.netPaidInr),
-    }));
-    const cases = await this.db.findMany("reconciliations", f);
-    const reserved = new Set(
-      cases.flatMap((x) => {
-        const ledger = x.allocationLedger ?? [];
-        const reversed = new Set(ledger.map((e) => e.reverses));
-        return ledger
-          .filter((e) => e.entryType === "BANK_UTR" && !reversed.has(e.id))
-          .map((e) => norm(e.referenceNumber));
-      }),
-    );
-    const credits = (await this.db.findMany("bankSettlements", f)).map((x) => ({
-      id: x.id,
-      platform: norm(x.platform),
-      utr: norm(x.utrNumber),
-      date: x.settlementDate,
-      amount: paisa(x.bankCreditInr),
-      claimed: !!x.recoveryClaimId || reserved.has(norm(x.utrNumber)),
-    }));
-    const recoveries = cases.flatMap((x) =>
-      (x.workflow?.verified ?? [])
-        .filter(
-          (v) =>
-            !x.allocationLedger?.some((a) => a.reverses === v.entryId) &&
-            credits.some((b) => b.id === v.bankId && b.claimed),
-        )
-        .map((v) => ({
-          id: v.entryId,
-          claim: x.id,
-          platform: norm(x.platform),
-          amount: v.amount,
-          utr: norm(v.utr),
-          bankId: v.bankId,
-          date: credits.find((b) => b.id === v.bankId)!.date,
-        })),
-    );
-    return { invoices, payouts, credits, recoveries, reserved };
-  }
   private async context(u: User) {
     const organizationId = u.activeOrganizationId,
       org = await this.db.findOne("organizations", { id: organizationId });
@@ -99,11 +43,19 @@ export class FinanceController {
       events.every((e, i) => e.sequence === i + 1),
       "Journal sequence gap",
     );
-    return { org, events, s: await this.sources(organizationId) };
+    return { org, events, s: await financeSources(this.db, organizationId) };
   }
   @Get()
-  @ApiOperation({ summary: "Report live accounting books, TCS/TDS/ITC balances, and bank settlement tie-outs for a YYYY-MM period" })
-  @ApiQuery({ name: "period", required: false, description: "Month in YYYY-MM format", example: "2026-10" })
+  @ApiOperation({
+    summary:
+      "Report live accounting books, TCS/TDS/ITC balances, and bank settlement tie-outs for a YYYY-MM period",
+  })
+  @ApiQuery({
+    name: "period",
+    required: false,
+    description: "Month in YYYY-MM format",
+    example: "2026-10",
+  })
   @ApiOkResponse({ description: "Finance desk close summary." })
   async read(@CurrentUser() u: User, @Query("period") period = today().slice(0, 7)) {
     check(
@@ -114,7 +66,10 @@ export class FinanceController {
     return reportBooks(events, s, period);
   }
   @Post()
-  @ApiOperation({ summary: "Append optimistic-locked finance ledger CSV rows (enforces locked tax period protection)" })
+  @ApiOperation({
+    summary:
+      "Append optimistic-locked finance ledger CSV rows (enforces locked tax period protection)",
+  })
   @ApiZodBody(FinanceWriteSchema)
   @ApiOkResponse({ description: "Posted finance events count and new revision." })
   @ApiValidationError()
@@ -141,4 +96,69 @@ export class FinanceController {
       return { revision: events.length, posted: rows.length };
     });
   }
+}
+
+export async function financeSources(
+  db: DatabaseService,
+  organizationId: string,
+): Promise<Sources> {
+  const f = { organizationId };
+  const invoices = (await db.findMany("investigations", f)).flatMap(({ payload: p }) =>
+    p.kind === "source"
+      ? p.docs
+          .filter((x) => x.kind === "Invoice")
+          .map((x) => ({
+            id: x.id,
+            platform: norm(x.platform),
+            po: norm(x.po),
+            invoice: norm(x.ref),
+            gstin: x.raw?.gstin ? norm(x.raw.gstin) : undefined,
+            amount: x.amount,
+            date: x.date,
+          }))
+      : [],
+  );
+  const payouts = (await db.findMany("payoutRecords", f)).map((x) => ({
+    id: x.id,
+    platform: norm(x.platform),
+    po: norm(x.poNumber),
+    date: x.payoutDate,
+    amount: paisa(x.netPaidInr),
+  }));
+  const cases = await db.findMany("reconciliations", f);
+  const reserved = new Set(
+    cases.flatMap((x) => {
+      const ledger = x.allocationLedger ?? [];
+      const reversed = new Set(ledger.map((e) => e.reverses));
+      return ledger
+        .filter((e) => e.entryType === "BANK_UTR" && !reversed.has(e.id))
+        .map((e) => norm(e.referenceNumber));
+    }),
+  );
+  const credits = (await db.findMany("bankSettlements", f)).map((x) => ({
+    id: x.id,
+    platform: norm(x.platform),
+    utr: norm(x.utrNumber),
+    date: x.settlementDate,
+    amount: paisa(x.bankCreditInr),
+    claimed: !!x.recoveryClaimId || reserved.has(norm(x.utrNumber)),
+  }));
+  const recoveries = cases.flatMap((x) =>
+    (x.workflow?.verified ?? [])
+      .filter(
+        (v) =>
+          !x.allocationLedger?.some((a) => a.reverses === v.entryId) &&
+          credits.some((b) => b.id === v.bankId && b.claimed),
+      )
+      .map((v) => ({
+        id: v.entryId,
+        claim: x.id,
+        platform: norm(x.platform),
+        amount: v.amount,
+        utr: norm(v.utr),
+        bankId: v.bankId,
+        date: credits.find((b) => b.id === v.bankId)!.date,
+      })),
+  );
+  return { invoices, payouts, credits, recoveries, reserved };
 }

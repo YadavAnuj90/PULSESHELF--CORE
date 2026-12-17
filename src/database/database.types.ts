@@ -20,7 +20,7 @@ export interface ToleranceRules {
 }
 
 export type AuditAction =
- | "ACCESS_CHANGED" | "SUPPORT_CHANGED" | "SESSION_CHANGED" | "PAYMENT_FAILED"
+ | "FINANCE_CHECK" | "ACCESS_CHANGED" | "SUPPORT_CHANGED" | "SESSION_CHANGED" | "PAYMENT_FAILED"
   | "AUTH_SIGNUP"
   | "AUTH_LOGIN"
   | "PASSWORD_RESET"
@@ -84,13 +84,22 @@ export type AuditAction =
   | "TAX_AUDIT_WORKBOOK_XLSX_EXPORTED"
   | "TAX_PERIOD_LOCKED"
   | "TAX_PERIOD_UNLOCKED"
+  | "ERP_VOUCHER_VERIFIED"
   | "ERP_VOUCHER_PUSHED"
   | "OMS_CATALOG_SYNCED"
   | "PORTFOLIO_CLIENT_PDF_EXPORTED"
   | "DOCK_QC_VERIFIED"
   | "PROMO_EVENT_SAVED"
   | "WORKSPACE_DATA_EXPORTED"
-  | "WORKSPACE_PURGED";
+  | "WORKSPACE_PURGED"
+  | "AI_COPILOT_QUERIED"
+  | "AI_RECOMMENDATION_SUPERSEDED"
+  | "AI_RECOMMENDATION_PROPOSED"
+  | "AI_RECOMMENDATION_APPROVED"
+  | "AI_RECOMMENDATION_REJECTED"
+  | "AI_RECOMMENDATION_EXECUTED"
+  | "AI_AGREEMENT_ANALYZED"
+  | "AI_ACCURACY_EVALUATED";
 
 export interface RateCard {
   id: string;
@@ -148,8 +157,10 @@ export interface TallyLedgerConfig {
 }
 
 export interface Organization {
+  financeRevision?:number;
   accessRules?: Array<{userId:string;department:string;profile:string;read:string[];write:string[];approve:boolean}>
   supportDays?: number
+  recurring?: import("../modules/billing/renewals").Recurring;
   paidUntil?: string
 
   id: string;
@@ -599,6 +610,7 @@ export interface BriefLog {
 }
 
 export interface SubscriptionInvoice {
+  liveCapture?:boolean;
   id: string;
   organizationId: string;
   plan: "growth" | "scale" | "partner";
@@ -677,6 +689,7 @@ export interface LeakageScan {
 
 export type ErpProvider =
   | "ZOHO_BOOKS"
+  | "BUSY" | "ERP_NEXT_JOURNAL" | "SAP_JOURNAL"
   | "TALLY_PRIME"
   | "UNICOMMERCE"
   | "SHOPIFY"
@@ -692,7 +705,18 @@ export type ErpProvider =
   | "MINUTES"
   | "BIGBASKET";
 
+export interface ReportLayout {
+  key:string; digest:string; headers:string[]; mapping:Record<string,string>;
+  reviewedBy?:string; reviewedAt?:string;
+}
 export interface ErpConnectionRecord {
+  layouts?: ReportLayout[];
+  pendingLayout?: ReportLayout | null;
+  lastReportAt?: string;
+  lastIssue?:string;
+  notifyFailures?:boolean;
+  receiptCheckAt?:string;
+
   autoSync?: boolean;
   syncOwner?: string;
   nextSyncAt?: string;
@@ -798,7 +822,8 @@ export interface ErpSyncLogRecord {
   organizationId: string;
   connectionId: string;
   provider: ErpProvider;
-  syncType: "VOUCHER_PUSH" | "RECOVERY_PUSH" | "CATALOG_PULL" | "INBOX_PULL" | "REPORT_PULL";
+  syncType: "RECEIPT_CHECK" | "VOUCHER_PUSH" | "RECOVERY_PUSH" | "CATALOG_PULL" | "INBOX_PULL" | "REPORT_PULL";
+  verification?: {digest:string; reference:string; day:string; destination:string; state:"UNVERIFIED"|"MATCHED"|"CONFLICT"|"UNAVAILABLE";checkedAt?:string;reason?:string};
   recordsAffected: number;
   status: "PUSHED_LIVE" | "PUSHED_SIMULATED" | "FAILED" | "PENDING";
   externalRef?: string;
@@ -815,7 +840,60 @@ export interface InvestigationEvent {
   sequence: number;
   payload: import("../modules/reconciliation/intelligence").EventData;
 }
+export interface AiEvidenceRef {
+  collection: string;
+  id: string;
+  label: string;
+  platform?: string;
+  amountPaisa?: number;
+  route?: string;
+}
+
+export interface AiDecisionRecord {
+  claimRevision?: number;
+  modelVersion?: string;
+  id: string;
+  organizationId: string;
+  actionType:
+    | "DISPATCH_CLAIM"
+    | "ESCALATE_DISPUTE"
+    | "PREPARE_EVIDENCE"
+    | "PAUSE_OOS_ADS"
+    | "RENEGOTIATE_CLAUSE"
+    | "REPLENISH_STOCK";
+  targetId: string;
+  platform?: QCommPlatform;
+  title: string;
+  rationale: string;
+  formula: string;
+  confidencePct: number;
+  predictedProbabilityPct: number;
+  expectedImpactPaisa: number;
+  priorityScore: number;
+  sourceRefs: AiEvidenceRef[];
+  requiresHumanApproval: boolean;
+  status: "PROPOSED" | "APPROVED" | "REJECTED" | "EXECUTED";
+  proposedByUserId: string;
+  proposedByEmail: string;
+  approvedByUserId?: string;
+  approvedByEmail?: string;
+  decisionNote?: string;
+  executionResult?: Record<string, unknown>;
+  actualOutcomePaisa?: number;
+  evaluatedAt?: string;
+  createdAt: string;
+  decidedAt?: string;
+  executedAt?: string;
+}
+
 export interface DatabaseSchema {
+  aiDecisions: AiDecisionRecord[];
+  financialChecks:import("../modules/auth/assurance.service").CheckRun[];
+  platformEvents: import("../modules/auth/platform").PlatformEvent[];
+  benchmarkEvents: import("../modules/profitability/benchmarks").BenchmarkEvent[];
+  commerceEvents: import("../modules/connectors/commerce").CommerceEvent[];
+  revenueEvents: import("../modules/reconciliation/revenue.controller").RevenueEvent[];
+  successEvents: import("../modules/billing/success.controller").SuccessEvent[];
   tickets: import("../modules/auth/enterprise.controller").Ticket[];
   actionEvents: import("../modules/reconciliation/action-centre").ActionEvent[];
   marketEvents: import("../modules/profitability/market").MarketEvent[];

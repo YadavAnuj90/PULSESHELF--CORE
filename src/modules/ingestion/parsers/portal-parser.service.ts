@@ -3,7 +3,7 @@ import { paisa, variance } from "../../../common/finance";
 import { Injectable } from "@nestjs/common";
 import ExcelJS from "exceljs";
 import Papa from "papaparse";
-import pdfParse from "pdf-parse";
+import {pdfPages,ocrPages} from "../pages";
 import { randomToken } from "../../../common/utils/crypto.util";
 import { TerminalIngestionError } from "../../../common/utils/file-validation.util";
 import type {
@@ -234,10 +234,9 @@ export class PortalParserService {
     buffer: Buffer,
     adapter: PortalDocumentAdapter,
   ): Promise<ParsedTableResult> {
-    let rawText = "";
+    let pages:string[]=[];
     try {
-      const result = await pdfParse(buffer);
-      rawText = result.text ?? "";
+      pages=await pdfPages(buffer);
     } catch {
       const hasEof = buffer.includes("%%EOF");
       if (!hasEof) {
@@ -246,7 +245,7 @@ export class PortalParserService {
         );
       }
     }
-    if (!rawText.trim()) {
+    if (!pages.length) {
       const url = process.env.OCR_ENDPOINT,
         token = process.env.OCR_TOKEN;
       if (!url?.startsWith("https://") || !token)
@@ -260,13 +259,14 @@ export class PortalParserService {
         },
         false,
       );
-      if (!data || typeof data !== "object" || !("text" in data) || typeof data.text !== "string")
-        throw new TerminalIngestionError("Invalid OCR response");
-      rawText = data.text;
+      const extracted=ocrPages(data);
+      if(extracted.some(p=>(p.confidence??1)<0.9))throw new TerminalIngestionError("Low OCR confidence. Review the original or import a verified CSV.");
+      pages=extracted.map(x=>x.text);
     }
-
-    const rows = adapter.extractPdfLines(fileName, rawText);
-    if (!rows.length)
+    const rawText=pages.join("\n");
+    const parsed=pages.map(text=>adapter.extractPdfLines(fileName,text));
+    const rows=parsed.flat();
+    if(!rows.length||parsed.some(page=>!page.length))
       throw new TerminalIngestionError("No supported PDF lines. Review the source file.");
     const headers = [
       "poNumber",

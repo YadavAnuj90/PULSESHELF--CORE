@@ -11,7 +11,11 @@ import {
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
-import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import {
+  ApiAuthSecurity,
+  ApiValidationError,
+  ApiZodBody,
+} from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
@@ -47,7 +51,21 @@ function provider(id: string) {
     const map = JSON.parse(process.env.MARKET_FEEDS_JSON || "{}");
     if (!Object.hasOwn(map, id)) return null;
     return z
-      .object({ secret: z.string().min(32), source: z.string().trim().min(2).max(140) })
+      .object({
+        secret: z.string().min(32),
+        source: z.string().trim().min(2).max(140),
+        licenseRef: z.string().trim().min(1).max(140).optional(),
+        expiresAt: z.string().datetime({ offset: true }).optional(),
+        platforms: z
+          .array(z.enum(["Blinkit", "Minutes", "Zepto", "Instamart", "BigBasket"]))
+          .min(1)
+          .optional(),
+      })
+      .refine((x) => !x.expiresAt || Date.parse(x.expiresAt) > Date.now())
+      .refine(
+        (x) =>
+          process.env.NODE_ENV !== "production" || !!(x.licenseRef && x.expiresAt && x.platforms),
+      )
       .parse(map[id]);
   } catch {
     return null;
@@ -81,6 +99,31 @@ export class MarketService {
       if (expected !== undefined && expected !== events.length)
         throw new ConflictException("Observations changed. Reload first.");
       const added = append(events, data, ctx);
+      if (data.kind === "request") {
+        const p = provider(ctx.organizationId);
+        const target = events.find((e) => e.id === data.target)?.payload.record;
+        check(
+          p && target?.kind === "ads" && (!p.platforms || p.platforms.includes(target.platform)),
+          "Provider unavailable for this campaign",
+        );
+      }
+      if (ctx.signed) {
+        const p = provider(ctx.organizationId);
+        check(p, "Provider unavailable");
+        if (p.platforms)
+          for (const e of added) {
+            const r = e.payload.record;
+            if ("platform" in r)
+              check(p.platforms.includes(r.platform), "Marketplace outside provider scope");
+            else if ("request" in r) {
+              const a = actions(rows(events)).find((a) => a.id === r.request);
+              check(
+                a && p.platforms.some((name) => name === a.platform),
+                "Action outside provider scope",
+              );
+            }
+          }
+      }
       await this.db.insertMany("marketEvents", added);
       return {
         revision: events.length + added.length,
@@ -98,11 +141,18 @@ export class MarketService {
 export class MarketController {
   constructor(private readonly service: MarketService) {}
   @Get()
-  @ApiOperation({ summary: "Get dark-store shelf availability, pricing, and competitor observations report" })
+  @ApiOperation({
+    summary: "Get dark-store shelf availability, pricing, and competitor observations report",
+  })
   @ApiOkResponse({ description: "Market intelligence summary and provider status." })
   async read(@CurrentUser() u: User) {
     const id = u.activeOrganizationId;
-    return { ...report(await this.service.load(id)), provider: provider(id)?.source ?? null };
+    const p = provider(id);
+    return {
+      ...report(await this.service.load(id)),
+      provider: p?.source ?? null,
+      license: p ? { reference: p.licenseRef, expires: p.expiresAt, platforms: p.platforms } : null,
+    };
   }
   @Post()
   @ApiOperation({ summary: "Submit authorized shelf feed or campaign action request" })
@@ -136,7 +186,9 @@ export class MarketController {
 export class MarketFeedController {
   constructor(private readonly service: MarketService) {}
   @Post()
-  @ApiOperation({ summary: "HMAC-signed external market telemetry & campaign-action pull receiver" })
+  @ApiOperation({
+    summary: "HMAC-signed external market telemetry & campaign-action pull receiver",
+  })
   @ApiZodBody(envelope)
   @ApiOkResponse({ description: "Telemetry ingested or pending campaign actions returned." })
   async receive(@Body() raw: unknown) {
@@ -159,7 +211,9 @@ export class MarketFeedController {
     check(msg.success, "Invalid provider payload");
     if (msg.data.kind === "pending") {
       const pending = actions(rows(await this.service.load(organizationId))).filter(
-        (x) => x.state === "PENDING",
+        (x) =>
+          x.state === "PENDING" &&
+          (!p.platforms || p.platforms.some((name) => name === x.platform)),
       );
       return {
         pending: pending.map((x) => ({
@@ -173,6 +227,7 @@ export class MarketFeedController {
     }
     return this.service.save(msg.data, {
       organizationId,
+      licenseRef: p.licenseRef,
       source: p.source,
       signed: true,
       actor: p.source,

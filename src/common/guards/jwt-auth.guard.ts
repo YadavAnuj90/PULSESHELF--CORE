@@ -84,6 +84,20 @@ export class JwtAuthGuard implements CanActivate {
       (area === "workspace" && route === "switch") ||
       (area === "enterprise" && route === "account");
     const writes = !["GET", "HEAD"].includes(req.method);
+    const posting = area === "connectors" && route.includes("push-vouchers");
+    if (posting && access && !access.approve)
+      throw new ForbiddenException("Reviewer access required to post external journals.");
+    if (
+      process.env.FINANCE_REQUIRE_MFA === "on" &&
+      writes &&
+      !user.factor &&
+      (posting || area==="commerce" || area==="benchmarks" || area==="platform" || area==="revenue" || area==="success" || (area==="billing"&&route==="renewal") || (area==="ai" && /^(accuracy|automation)\//.test(route)) ||
+        ["claims", "finance", "tax", "margins", "reconciliation"].includes(area) ||
+        (area === "enterprise" && route.includes("review")))
+    )
+      throw new ForbiddenException(
+        "Enable an authenticator under Control room → Security before making financial changes.",
+      );
     if (access && !exempt) {
       const key = area === "workspace" ? area + "/" + route : area;
       if (!access.read.includes(key) || (writes && !access.write.includes(key)))
@@ -91,7 +105,7 @@ export class JwtAuthGuard implements CanActivate {
       if (
         writes &&
         !access.approve &&
-        ["claims", "actions", "finance", "margins", "market", "supply", "investigations"].includes(
+        ["commerce","benchmarks","platform","revenue","ai","claims", "actions", "finance", "margins", "market", "supply", "investigations"].includes(
           area,
         )
       )
@@ -102,7 +116,8 @@ export class JwtAuthGuard implements CanActivate {
       Date.parse(org.paidUntil) < Date.now() &&
       writes &&
       !exempt &&
-      !["billing", "enterprise"].includes(area)
+      !(area==="benchmarks" && req.body?.kind==="withdraw") &&
+      !["billing", "enterprise","success"].includes(area)
     )
       throw new ForbiddenException("Subscription ended. Renew in billing to resume changes.");
     req.session = session;

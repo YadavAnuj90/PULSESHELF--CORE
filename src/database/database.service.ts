@@ -1,4 +1,4 @@
-import {TicketModel} from "./mongo.schemas"
+import {CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel} from "./mongo.schemas"
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
@@ -93,7 +93,8 @@ const EMPTY_DB: DatabaseSchema = {
   adExecutionLogs: [],
   statutoryFilings: [],
   erpConnections: [],
-  tickets:[],actionEvents: [],
+  aiDecisions: [],
+  financialChecks:[],tickets:[],platformEvents:[],benchmarkEvents:[],commerceEvents:[],revenueEvents:[],successEvents:[],actionEvents: [],
   marketEvents: [],
   supplyEvents: [],
   marginEvents: [],
@@ -136,7 +137,8 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   adExecutionLogs: AdExecutionLogModel,
   statutoryFilings: StatutoryFilingModel,
   erpConnections: ErpConnectionModel,
-  tickets:TicketModel,actionEvents: ActionEventModel,
+  aiDecisions: AiDecisionModel,
+  financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
   marketEvents: MarketEventModel,
   supplyEvents: SupplyEventModel,
   marginEvents: MarginEventModel,
@@ -222,6 +224,12 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   private jsonMutex: Promise<void> = Promise.resolve();
   private mongoConnected = false;
   private transactionsSupported = true;
+  private listenersAttached = false;
+
+  isReady(): boolean {
+    if (!this.mongoConnected) return true;
+    return mongoose.connection.readyState === 1;
+  }
 
   get driverInfo(): {
     activeDriver: "mongodb" | "json";
@@ -230,15 +238,34 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   } {
     return {
       activeDriver: this.mongoConnected ? "mongodb" : "json",
-      mongoConnected: this.mongoConnected,
-      transactionsEnabled: this.mongoConnected && this.transactionsSupported,
+      mongoConnected: this.mongoConnected && mongoose.connection.readyState === 1,
+      transactionsEnabled:
+        this.mongoConnected &&
+        mongoose.connection.readyState === 1 &&
+        this.transactionsSupported,
     };
   }
 
   async onModuleInit() {
     if (ENV.mongodbUri && ENV.dbDriver !== "json") {
       try {
-        await mongoose.connect(ENV.mongodbUri, { serverSelectionTimeoutMS: 5000 });
+        if (!this.listenersAttached) {
+          this.listenersAttached = true;
+          mongoose.connection.on("disconnected", () => {
+            this.logger.warn("MongoDB connection lost; background schedulers paused until reconnected.");
+          });
+          mongoose.connection.on("reconnected", () => {
+            this.logger.log("MongoDB connection restored.");
+          });
+          mongoose.connection.on("error", (connErr) => {
+            this.logger.warn(`MongoDB connection error: ${(connErr as Error)?.message ?? String(connErr)}`);
+          });
+        }
+        await mongoose.connect(ENV.mongodbUri, {
+          serverSelectionTimeoutMS: 8000,
+          socketTimeoutMS: 45000,
+          heartbeatFrequencyMS: 10000,
+        });
         await Promise.all(Object.values(MODEL_MAP).map((m) => m.createIndexes()));
         this.mongoConnected = true;
         if (ENV.nodeEnv !== "production") await this.migrateLocalJsonOnceIfEmpty();
@@ -305,7 +332,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       adExecutionLogs: parsed.adExecutionLogs ?? [],
       statutoryFilings: parsed.statutoryFilings ?? [],
       erpConnections: parsed.erpConnections ?? [],
-      tickets:parsed.tickets??[],actionEvents: parsed.actionEvents ?? [],
+      financialChecks:parsed.financialChecks??[],tickets:parsed.tickets??[],platformEvents:parsed.platformEvents??[],benchmarkEvents:parsed.benchmarkEvents??[],commerceEvents:parsed.commerceEvents??[],revenueEvents:parsed.revenueEvents??[],successEvents:parsed.successEvents??[],actionEvents: parsed.actionEvents ?? [],
       marketEvents: parsed.marketEvents ?? [],
       supplyEvents: parsed.supplyEvents ?? [],
       marginEvents: parsed.marginEvents ?? [],
@@ -322,6 +349,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       contactMessages: parsed.contactMessages ?? [],
       scans: parsed.scans ?? [],
       auditLogs: parsed.auditLogs ?? [],
+      aiDecisions: parsed.aiDecisions ?? [],
     };
   }
 
@@ -333,7 +361,21 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     const tmp = `${ENV.dataFile}.${process.pid}.${Date.now()}.tmp`;
     await fs.mkdir(path.dirname(ENV.dataFile), { recursive: true });
     await fs.writeFile(tmp, JSON.stringify(db, null, 2), "utf8");
-    await fs.rename(tmp, ENV.dataFile);
+    // Windows readers can briefly block an atomic replace. Retry only the rename,
+    // never the transaction callback, and preserve the previous file on failure.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rename(tmp, ENV.dataFile);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (attempt >= 6 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) {
+          await fs.unlink(tmp).catch(() => undefined);
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
+      }
+    }
   }
 
   private async migrateLocalJsonOnceIfEmpty(): Promise<void> {
@@ -380,6 +422,20 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  // Serialize hash-chain appends without changing the finance review revision.
+  async lockAudit(organizationId:string){
+    const session=this.txSession.getStore();
+    if(!this.mongoConnected || !session)return;
+    await OrganizationModel.updateOne({id:organizationId},{$inc:{auditRevision:1}},{session});
+  }
+
+  // Long-running read-only checks share a point in time without holding a write transaction.
+  async readSnapshot<T>(fn:()=>Promise<T>):Promise<T>{
+    if(!this.mongoConnected)return this.jsonTxActive.run(await this.readJsonStore(),fn);
+    const session=await mongoose.startSession({snapshot:true});
+    try{return await this.txSession.run(session,fn)}
+    finally{await session.endSession()}
+  }
   async runTransaction<T>(fn: () => Promise<T>): Promise<T> {
     if (this.mongoConnected) {
       const existingSession = this.txSession.getStore();
@@ -430,10 +486,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       const txCopy = structuredClone(snapshot);
       try {
         output = await this.jsonTxActive.run(txCopy, fn);
-        const tmp = `${ENV.dataFile}.${process.pid}.${Date.now()}.tmp`;
-        await fs.mkdir(path.dirname(ENV.dataFile), { recursive: true });
-        await fs.writeFile(tmp, JSON.stringify(txCopy, null, 2), "utf8");
-        await fs.rename(tmp, ENV.dataFile);
+        await this.writeJsonStore(txCopy);
       } catch (err) {
         capturedErr = err;
       }
@@ -446,11 +499,11 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   async findMany<K extends CollectionKey>(
     collection: K,
     filter: Record<string, unknown> = {},
-    opts?: { sort?: Record<string, 1 | -1>; limit?: number },
+    opts?: { sort?: Record<string, 1 | -1>; limit?: number; omit?: string[] },
   ): Promise<DatabaseSchema[K]> {
     if (this.mongoConnected) {
       const session = this.txSession.getStore() ?? undefined;
-      let query = MODEL_MAP[collection].find(filter, { _id: 0 }).session(session ?? null);
+      let query = MODEL_MAP[collection].find(filter, { _id: 0, ...Object.fromEntries((opts?.omit??[]).map(field=>[field,0])) }).session(session ?? null);
       if (opts?.sort) query = query.sort(opts.sort);
       if (opts?.limit && opts.limit > 0) query = query.limit(opts.limit);
       const docs = (await query.lean()) as Array<Record<string, unknown>>;

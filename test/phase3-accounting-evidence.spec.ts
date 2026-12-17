@@ -86,6 +86,31 @@ describe("PulseShelf Phase 3 — Multi-Slab Tally Accounting, CA Ledger Config, 
     fs.rmSync(testTmpRoot, { recursive: true, force: true });
   });
 
+  it("loads an empty reconciliation summary while still rejecting empty Tally exports", async () => {
+    const client = request(app.getHttpServer());
+    const auth = `Bearer ${rivalToken}`;
+    const { body } = await client.get("/api/reconciliation/export/summary")
+      .set("Authorization", auth).expect(200);
+    expect(body.totals.totalDebitsInr).toBe(0);
+    expect(body.totals.totalCreditsInr).toBe(0);
+    await client.get("/api/reconciliation/export/tally")
+      .set("Authorization", auth).expect(400);
+  });
+
+  it("retries a busy JSON file replacement without replaying the transaction", async () => {
+    const io = require("node:fs/promises") as typeof import("node:fs/promises");
+    const rename = jest.spyOn(io, "rename")
+      .mockRejectedValueOnce(Object.assign(new Error("sharing violation"), { code: "EPERM" }));
+    const operation = jest.fn(async () => "committed");
+    try {
+      await expect(db.runTransaction(operation)).resolves.toBe("committed");
+      expect(operation).toHaveBeenCalledTimes(1);
+      expect(rename.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
   it("1. Export Summary & Multi-Slab TallyPrime XML split GST slabs, CGST+SGST vs IGST, Sec 52 TCS & 194-O TDS with exact Dr === Cr", async () => {
     const summaryRes = await request(app.getHttpServer())
       .get("/api/reconciliation/export/summary")

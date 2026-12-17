@@ -4,6 +4,9 @@ export const UpsertConnectorSchema = z.object({
   provider: z.enum([
     "ZOHO_BOOKS",
     "TALLY_PRIME",
+    "BUSY",
+    "ERP_NEXT_JOURNAL",
+    "SAP_JOURNAL",
     "UNICOMMERCE",
     "SHOPIFY",
     "GMAIL_INBOX",
@@ -22,6 +25,7 @@ export const UpsertConnectorSchema = z.object({
   endpointUrl: z.string().trim().optional(),
   externalOrgId: z.string().trim().optional(),
   secretToken: z.string().trim().min(4, "Provide an API token, OAuth token, or bridge key."),
+  refreshToken: z.string().trim().min(8).max(4096).optional(),
   companyName: z.string().trim().optional(),
   senderFilters: z.array(z.string().trim().min(2)).optional(),
   syncIntervalMinutes: z.coerce.number().int().min(15).max(1440).optional(),
@@ -83,9 +87,14 @@ export const OAuthSchema = z.object({
   state: z.string().min(20).max(4096),
   code: z.string().min(1).max(8192),
 });
-export const RunSchema = z.object({ days: z.number().int().min(1).max(365).optional() });
+export const RunSchema = z.object({
+  windowDays: z.number().int().min(1).max(365).optional(),
+  days: z.number().int().min(1).max(365).optional(),
+});
 export const ScheduleSchema = z.object({
   enabled: z.boolean(),
+  verifyOnly: z.boolean().optional(),
+  notifyFailures: z.boolean().optional(),
   minutes: z.number().int().min(15).max(1440),
   expectedReports: z
     .array(z.enum(["PO", "GRN", "PAYOUT", "DEBIT_NOTE", "CREDIT_NOTE", "BANK_UTR", "SOR_STOCK"]))

@@ -12,7 +12,11 @@ import {
 import { randomUUID } from "node:crypto";
 import { ApiOkResponse, ApiOperation, ApiQuery, ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
-import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import {
+  ApiAuthSecurity,
+  ApiValidationError,
+  ApiZodBody,
+} from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
@@ -21,10 +25,16 @@ import { DatabaseService } from "../../database/database.service";
 import type { User } from "../../database/database.types";
 import { AuditService } from "../audit/audit.service";
 import { PLAN_CATALOG } from "../billing/billing.service";
-import { balance, claimFilter, hours, report } from "../../common/finance";
+import { AssuranceService } from "./assurance.service";
+import { claimReport } from "../../database/claim-report";
 const areas = [
   "workspace/overview",
   "enterprise",
+  "commerce",
+  "benchmarks",
+  "platform",
+  "revenue",
+  "success",
   "imports",
   "jobs",
   "skus",
@@ -45,6 +55,9 @@ const areas = [
   "notifications",
 ] as const;
 const text = z.string().trim().min(1).max(140);
+const reviewSchema = z
+  .object({ id: text, fingerprint: z.string().regex(/^[a-f0-9]{64}$/), reference: text })
+  .strict();
 const command = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("policy"),
@@ -84,6 +97,7 @@ export type Ticket = {
   comments: { at: string; author: string; note: string }[];
 };
 const EnterpriseFiltersSchema = z.object({
+  asOf: z.string().date().optional(),
   from: z.string().date().optional(),
   to: z.string().date().optional(),
   platform: text.optional(),
@@ -101,9 +115,34 @@ export class EnterpriseController {
   constructor(
     private db: DatabaseService,
     private audit: AuditService,
+    private checks: AssuranceService,
   ) {}
+  @Get("checks")
+  @Roles("founder", "ca")
+  @ApiOperation({ summary: "Read the latest twenty financial validation runs" })
+  listChecks(@CurrentUser() u: User) {
+    return this.checks.list(u);
+  }
+  @Post("checks")
+  @Roles("founder", "ca")
+  @ApiOperation({ summary: "Validate case history and journal balances without changing entries" })
+  runChecks(@CurrentUser() u: User) {
+    return this.checks.run(u);
+  }
+  @Post("checks/review")
+  @Roles("ca")
+  @ApiOperation({ summary: "Record an independent review of a specific financial check" })
+  @ApiZodBody(reviewSchema)
+  review(@CurrentUser() u: User, @Body() raw: unknown) {
+    const p = reviewSchema.safeParse(raw);
+    if (!p.success)
+      throw new BadRequestException("Enter a review reference and choose a completed check");
+    return this.checks.review(u, p.data.id, p.data.fingerprint, p.data.reference);
+  }
   @Get("account")
-  @ApiOperation({ summary: "Fetch active owner status, department access rule, plan limits, and paidUntil" })
+  @ApiOperation({
+    summary: "Fetch active owner status, department access rule, plan limits, and paidUntil",
+  })
   @ApiOkResponse({ description: "Account and department policy details." })
   async account(@CurrentUser() u: User) {
     const org = (await this.db.findOne("organizations", { id: u.activeOrganizationId }))!;
@@ -117,7 +156,11 @@ export class EnterpriseController {
   }
   @Get()
   @Roles("founder", "ca")
-  @ApiOperation({ summary: "Query enterprise financial controls, reconciliation queue, support tickets, and invoices" })
+  @ApiOperation({
+    summary:
+      "Query enterprise financial controls, reconciliation queue, support tickets, and invoices",
+  })
+  @ApiQuery({ name: "asOf", required: false, description: "End of day in India, YYYY-MM-DD" })
   @ApiQuery({ name: "from", required: false, description: "Start date (YYYY-MM-DD)" })
   @ApiQuery({ name: "to", required: false, description: "End date (YYYY-MM-DD)" })
   @ApiQuery({ name: "platform", required: false })
@@ -131,13 +174,8 @@ export class EnterpriseController {
     if (!filters.success) throw new BadRequestException("Check report filters");
     const f = filters.data,
       organizationId = u.activeOrganizationId;
-    const [org, records, tickets, invoices] = await Promise.all([
+    const [org, tickets, invoices] = await Promise.all([
       this.db.findOne("organizations", { id: organizationId }),
-      this.db.findMany("reconciliations", {
-        organizationId,
-        ...(f.platform ? { platform: f.platform } : {}),
-        ...(f.status ? { status: f.status } : {}),
-      }),
       this.db.findMany("tickets", { organizationId }, { sort: { updatedAt: -1 } }),
       this.db.findMany(
         "subscriptionInvoices",
@@ -147,40 +185,10 @@ export class EnterpriseController {
     ]);
     if (!org || org.workspaceMode === "SANDBOX")
       throw new ForbiddenException("Use a live workspace");
-    const selected = records
-      .filter(claimFilter(f))
-      .filter(
-        (c) =>
-          !f.q ||
-          [c.poNumber, c.internalSku, c.issueType, c.id]
-            .join(" ")
-            .toLowerCase()
-            .includes(f.q.toLowerCase()),
-      );
-    const lines = selected.map((c) => ({
-      id: c.id,
-      po: c.poNumber,
-      sku: c.internalSku,
-      issue: c.issueType,
-      status: c.status,
-      platform: c.platform,
-      date: (c.docDate || c.createdAt).slice(0, 10),
-      hours: hours(c),
-      ...balance(c),
-    }));
-    lines.sort(
-      (a, b) =>
-        (f.sort === "due"
-          ? a.hours - b.hours
-          : f.sort === "date"
-            ? b.date.localeCompare(a.date)
-            : b.outstandingPaisa - a.outstandingPaisa) || a.id.localeCompare(b.id),
-    );
+    const result = await claimReport(this.db, organizationId, f);
     const days = org.supportDays ?? 365;
     return {
-      summary: report(selected),
-      count: lines.length,
-      rows: lines.slice((f.page - 1) * 25, f.page * 25),
+      ...result,
       members: org.members ?? [],
       areas,
       tickets,
@@ -200,7 +208,10 @@ export class EnterpriseController {
   }
   @Post()
   @Roles("founder", "ca")
-  @ApiOperation({ summary: "Execute enterprise command (department policy, support ticket create/change, retention, or purge)" })
+  @ApiOperation({
+    summary:
+      "Execute enterprise command (department policy, support ticket create/change, retention, or purge)",
+  })
   @ApiZodBody(command)
   @ApiOkResponse({ description: "Command executed and logged to AuditLog." })
   @ApiValidationError()

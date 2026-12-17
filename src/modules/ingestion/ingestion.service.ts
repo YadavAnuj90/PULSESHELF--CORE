@@ -198,7 +198,7 @@ export class IngestionService {
     }
   }
 
-  async uploadFile(user: User, dto: UploadPortalFileDto, file?: Express.Multer.File) {
+  async uploadFile(user: User, dto: UploadPortalFileDto, file?: Express.Multer.File, guardLayout?:LayoutGuard) {
     const buffer =
       file?.buffer && file.buffer.length > 0
         ? file.buffer
@@ -224,7 +224,7 @@ export class IngestionService {
       mimeType,
       rawBuffer: cleanBuffer,
       sheetName: dto.sheetName,
-      providedMapping,
+      providedMapping,guardLayout,
     });
 
     await this.audit.record({
@@ -253,6 +253,7 @@ export class IngestionService {
     mimeType: string;
     rawBuffer: Buffer;
     sheetName?: string;
+    guardLayout?:LayoutGuard;
     providedMapping?: Record<string, string>;
   }) {
     const parserVersion =
@@ -351,6 +352,10 @@ export class IngestionService {
                     params.platform,
                   );
 
+            if(params.guardLayout){
+              try{params.guardLayout({...parsed,totalRowsDetected:parsed.rows.length,suggestedMapping:activeMapping});}
+              catch{throw new TerminalIngestionError("Automated report layout requires review");}
+            }
             const { reconciliations: rawParsedRecs, newUnmapped } =
               this.parser.buildReconciliations({
                 organizationId: params.organizationId,
@@ -1061,3 +1066,5 @@ export class IngestionService {
     };
   }
 }
+
+type LayoutGuard=(layout:Pick<Awaited<ReturnType<IngestionService["previewFile"]>>, "headers"|"format"|"adapterVersion"|"totalRowsDetected"|"suggestedMapping">)=>void;

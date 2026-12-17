@@ -101,7 +101,12 @@ export class CentreService {
     )
       return;
     this.timer = setInterval(
-      () => void this.tick().catch(() => Logger.error("Action scheduler unavailable")),
+      () =>
+        void this.tick().catch((err) =>
+          Logger.error(
+            `Action scheduler unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        ),
       60000,
     );
     this.timer.unref();
@@ -297,7 +302,7 @@ export class CentreService {
     });
   }
   async tick() {
-    if (this.running) return;
+    if (this.running || !this.db.isReady()) return;
     this.running = true;
     try {
       const ids = new Set(

@@ -1,0 +1,7 @@
+// Keep local payment credentials out of tests. Gateway suites supply their own fixtures.
+Object.assign(process.env, {
+  RAZORPAY_KEY_ID: "",
+  RAZORPAY_KEY_SECRET: "",
+  RAZORPAY_WEBHOOK_SECRET: "",
+  RAZORPAY_PLANS_JSON: "[]",
+});

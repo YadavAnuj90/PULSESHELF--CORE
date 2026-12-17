@@ -309,4 +309,232 @@ describe("Plan 02 automation", () => {
       .expect(201);
     expect(response.body.batches.map((b: { docType: string }) => b.docType)).toEqual(["PO", "GRN"]);
   });
+
+  it("stops changed reports, checks layout approval and keeps the original retry range", async () => {
+    const id = await connect("ZEPTO");
+    const mock = jest.spyOn(global, "fetch");
+    const page = (extra: string) =>
+      json({
+        files: [
+          {
+            name: "purchase-order.csv",
+            contentBase64: Buffer.from(
+              "poNumber,internalSku,skuTitle,poQty,expectedPayoutInr" +
+                extra +
+                "\nPO-221,SKU-A,Test,10,1000.50" +
+                (extra ? ",details" : ""),
+            ).toString("base64"),
+          },
+        ],
+      });
+    mock.mockImplementation(async () => page(""));
+    const first = await run(id).expect(200);
+    expect(first.body.quality[0].key).toBe("Zepto/PO/csv");
+    mock.mockImplementation(async () => page(",NewColumn"));
+    await run(id, 90).expect(503);
+    const saved = await db.findOne("erpConnections", { id });
+    expect(saved?.pendingLayout?.headers).toContain("NewColumn");
+    const approve = (hash: string) => post("connectors/" + id + "/layout/" + hash).send({});
+    await approve("outdated").expect(409);
+    await approve(saved!.pendingLayout!.digest).expect(200);
+    const retry = await run(id, 1).expect(200);
+    expect(retry.body.from).toBe(saved!.retryFrom);
+    expect((await db.findOne("erpConnections", { id }))?.pendingLayout).toBeNull();
+  }, 30000);
+  it("checks Tally XML by company, reference and balances without reposting", async () => {
+    const id = (
+      await post("connectors")
+        .send({
+          provider: "TALLY_PRIME",
+          label: "Books",
+          externalOrgId: "Tea & Co",
+          endpointUrl: feed,
+          secretToken: "key1234",
+        })
+        .expect(201)
+    ).body.connection.id;
+    const mock = jest.spyOn(global, "fetch");
+    mock.mockImplementationOnce(
+      async () => new Response("<RESPONSE><CREATED>1</CREATED><ERRORS>0</ERRORS></RESPONSE>"),
+    );
+    const push = () => post("connectors/" + id + "/push-vouchers").send({ livePush: true });
+    // Use a new posting, independent of the unconfirmed earlier test.
+    await post("imports/upload")
+      .send({
+        platform: "Blinkit",
+        docType: "PAYOUT",
+        fileName: "new.csv",
+        content:
+          "poNumber,internalSku,expectedPayoutInr,actualPayoutInr\nPO-898,SKU-B,500.00,480.00",
+      })
+      .expect(201);
+    const result = await push().expect(200);
+    const xml = String(mock.mock.calls[0][1]?.body);
+    expect(xml).toContain("Tea &amp; Co");
+    const check = () => post("connectors/" + id + "/verify/" + result.body.syncLog.id).send({});
+    mock.mockImplementationOnce(async () => new Response(xml));
+    expect((await check().expect(200)).body.verification.state).toBe("MATCHED");
+    expect(mock.mock.calls[1][1]?.body).toContain("Day Book");
+    mock.mockImplementationOnce(
+      async () => new Response(xml.replace("<REFERENCE>", "<REFERENCE>wrong")),
+    );
+    expect((await check().expect(200)).body.verification.state).toBe("CONFLICT");
+    await push().expect(400);
+    expect(mock).toHaveBeenCalledTimes(3);
+  });
+  it("reconciles a bridge journal, rejects a changed ledger, and never posts on schedule", async () => {
+    const id = (
+      await post("connectors")
+        .send({
+          provider: "BUSY",
+          label: "Busy",
+          externalOrgId: "org",
+          endpointUrl: feed,
+          secretToken: "key1234",
+        })
+        .expect(201)
+    ).body.connection.id;
+    const mock = jest.spyOn(global, "fetch");
+    let payload: any;
+    mock.mockImplementationOnce(async (_, opts) => {
+      payload = JSON.parse(String(opts?.body));
+      return json({ ...payload, id: "J1", status: "posted" });
+    });
+    const saved = await post("connectors/" + id + "/push-vouchers")
+      .send({ livePush: true })
+      .expect(200);
+    mock.mockImplementation(async () => json({ ...payload, id: "J1", status: "posted" }));
+    const first = await run(id).expect(200);
+    expect(first.body.matched).toBe(1);
+    payload.lines[0].account = "Different";
+    await run(id).expect(503);
+    expect(
+      (await db.findOne("erpSyncLogs", { id: saved.body.syncLog.id }))?.verification?.state,
+    ).toBe("CONFLICT");
+    expect(mock.mock.calls.filter(([, o]) => o?.method === "POST")).toHaveLength(1);
+  });
+
+  it("handles OCR pages separately and blocks uncertain automated extractions", async () => {
+    const old = process.env.OCR_ENDPOINT,
+      token = process.env.OCR_TOKEN;
+    process.env.OCR_ENDPOINT = "https://ocr.example/read";
+    process.env.OCR_TOKEN = "test";
+    try {
+      const parser = app.get(PortalParserService);
+      const input = Buffer.from("%PDF-1.4 %%EOF");
+      const pages = [
+        { text: "BL-PO-88412 BL-104921 RTV Deduction INR 425.29", confidence: 0.99 },
+        { text: "BL-PO-88413 BL-104922 RTV Deduction INR 129.21", confidence: 0.96 },
+      ];
+      const mock = jest.spyOn(global, "fetch").mockImplementation(async () => json({ pages }));
+      expect(
+        (await parser.parseRawBuffer("scanned.pdf", input)).rows.map((x) => x.varianceInr),
+      ).toEqual(["425.29", "129.21"]);
+      pages[1].confidence = 0.65;
+      await expect(parser.parseRawBuffer("scanned.pdf", input)).rejects.toThrow("Low OCR");
+      expect(mock).toHaveBeenCalledTimes(2);
+    } finally {
+      if (old) process.env.OCR_ENDPOINT = old;
+      else delete process.env.OCR_ENDPOINT;
+      if (token) process.env.OCR_TOKEN = token;
+      else delete process.env.OCR_TOKEN;
+    }
+  });
+  it("refreshes Zoho credentials privately and checks a published INR journal", async () => {
+    const { ReconciliationService } = await import(
+      "../src/modules/reconciliation/reconciliation.service"
+    );
+    const acc = await app.get(ReconciliationService).computeMultiSlabAccounting(org);
+    const old = { ...process.env };
+    try {
+      process.env.ZOHO_LEDGER_IDS = JSON.stringify(
+        Object.fromEntries(acc.entries.map((e, i) => [e.ledger, String(i + 100)])),
+      );
+      process.env.ZOHO_CLIENT_ID = "client";
+      process.env.ZOHO_CLIENT_SECRET = "test-secret";
+      const id = (
+        await post("connectors")
+          .send({
+            provider: "ZOHO_BOOKS",
+            label: "Zoho Books",
+            externalOrgId: "42345",
+            secretToken: "old-access",
+            refreshToken: "private-refresh",
+          })
+          .expect(201)
+      ).body.connection.id;
+      const mock = jest
+        .spyOn(global, "fetch")
+        .mockResolvedValueOnce(json({ access_token: "new-access", expires_in: 3600 }))
+        .mockResolvedValueOnce(json({ code: 0, journal: { journal_id: "799" } }));
+      const out = await post("connectors/" + id + "/push-vouchers")
+        .send({ livePush: true })
+        .expect(200);
+      expect(mock.mock.calls[1][1]?.headers).toHaveProperty(
+        "Authorization",
+        "Zoho-oauthtoken new-access",
+      );
+      const journal = JSON.parse(String(mock.mock.calls[1][1]?.body));
+      mock.mockResolvedValueOnce(
+        json({
+          code: 0,
+          journal: { ...journal, journal_id: "799", status: "published", currency_code: "INR" },
+        }),
+      );
+      expect(
+        (
+          await post("connectors/" + id + "/verify/" + out.body.syncLog.id)
+            .send({})
+            .expect(200)
+        ).body.ok,
+      ).toBe(true);
+      expect(JSON.stringify((await get("connectors")).body)).not.toContain("private-refresh");
+    } finally {
+      for (const k of ["ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_LEDGER_IDS"]) {
+        if (old[k]) process.env[k] = old[k];
+        else delete process.env[k];
+      }
+    }
+  });
+
+  it("processes consecutive bounded slices and refuses stale layout approvals", async () => {
+    const id = await connect("INSTAMART");
+    const mock = jest.spyOn(global, "fetch").mockImplementation(async () => json({ files: [] }));
+    const slice = (days?: number) =>
+      post("connectors/" + id + "/run").send({ days, windowDays: 2 });
+    const first = await slice(25).expect(200);
+    const second = await slice().expect(200);
+    expect(first.body.partial).toBe(true);
+    expect(second.body.from).toBe(first.body.to);
+    expect(Date.parse(first.body.to) - Date.parse(first.body.from)).toBe(2 * 86400000);
+    expect(mock).toHaveBeenCalledTimes(2);
+    await post("connectors/" + id + "/layout/invalid")
+      .send({})
+      .expect(409);
+  });
+  it("alerts the owner once on recurring scheduled issues and pauses revoked access", async () => {
+    const id = await connect("BIGBASKET");
+    const { NotificationsService } = await import(
+      "../src/modules/notifications/notifications.service"
+    );
+    const notify = jest
+      .spyOn(app.get(NotificationsService), "dispatchMessage")
+      .mockResolvedValue({} as never);
+    jest.spyOn(global, "fetch").mockImplementation(async () => json({ files: [] }));
+    await post("connectors/" + id + "/schedule")
+      .send({ enabled: true, minutes: 60, notifyFailures: true, expectedReports: ["PO"] })
+      .expect(200);
+    const worker = app.get(AutomationService);
+    await worker.tick();
+    await db.updateOne("erpConnections", { id }, { nextSyncAt: new Date(0).toISOString() });
+    await worker.tick();
+    expect(notify).toHaveBeenCalledTimes(1);
+    await db.updateOne(
+      "erpConnections",
+      { id },
+      { nextSyncAt: new Date(0).toISOString(), syncOwner: "missing-user" },
+    );
+    await worker.tick();
+    expect((await db.findOne("erpConnections", { id }))?.autoSync).toBe(false);
+  });
 });

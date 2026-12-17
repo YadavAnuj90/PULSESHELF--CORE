@@ -63,8 +63,13 @@ export class ClaimsService {
   onModuleInit() {
     if (process.env.NODE_ENV !== "test" && process.env.CLAIM_SCHEDULER !== "off") {
       this.timer = setInterval(
-        () => void this.tick().catch(() => Logger.error("Claims queue unavailable")),
-        60000,
+        () =>
+          void this.tick().catch((err) =>
+            Logger.error(
+              `Claims queue unavailable: ${err instanceof Error ? err.message : String(err)}`,
+            ),
+          ),
+        62000,
       );
       this.timer.unref();
     }
@@ -266,7 +271,7 @@ export class ClaimsService {
     });
     w.stage = "Pending";
   }
-  async change(u: User, id: string, revision: number, a: Action) {
+  async change(u: User, id: string, revision: number, a: Action, queueOnly=false) {
     const organizationId = u.activeOrganizationId;
     const result = await this.db.runTransaction(async () => {
       await this.db.lockFinance(organizationId);
@@ -424,7 +429,7 @@ export class ClaimsService {
       const item = await saveCase(this.db, c, { ...patch, workflow: w }, u.email, message);
       return { ok: true, revision: item.revision, stage: w.stage };
     });
-    if (a.kind === "submit") return this.deliver(organizationId, id);
+    if (a.kind === "submit" && !queueOnly) return this.deliver(organizationId, id);
     return result;
   }
   private async recover(
@@ -696,7 +701,7 @@ export class ClaimsService {
     return { ok: true, stage: current.stage, receipt };
   }
   async tick() {
-    if (this.busy) return;
+    if (this.busy || !this.db.isReady()) return;
     this.busy = true;
     try {
       const rows = await this.db.findMany("reconciliations", {

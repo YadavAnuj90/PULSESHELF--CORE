@@ -63,11 +63,22 @@ export function open(r: Claim) {
   return r.inactive ? 0 : balance(r).outstandingPaisa / 100;
 }
 export function report(rows: Claim[]) {
-  const active = rows.filter((r) => !r.inactive);
-  const outstanding = sumInr(active, open),
-    recovered = sumInr(active, (r) => balance(r).recoveredPaisa / 100),
-    writtenOff = sumInr(active, (r) => balance(r).writtenOffPaisa / 100);
-  const gross = sumInr(active, (r) => r.amountInr);
+  let g = 0,
+    o = 0,
+    r = 0,
+    w = 0;
+  for (const row of rows) {
+    if (row.inactive) continue;
+    const b = balance(row);
+    g = safe(g + b.amountPaisa);
+    o = safe(o + b.outstandingPaisa);
+    r = safe(r + b.recoveredPaisa);
+    w = safe(w + b.writtenOffPaisa);
+  }
+  const gross = g / 100,
+    outstanding = o / 100,
+    recovered = r / 100,
+    writtenOff = w / 100;
   return {
     gross,
     outstanding,
@@ -142,21 +153,35 @@ export async function saveCase(
   }
   const next = { ...r, ...patch, revision: (r.revision ?? 0) + 1 };
   const history = r.history?.length ? r.history : [snapshot(r, "migration", "Opening balance")];
-  const persist = () => db.updateOne(
-    "reconciliations",
-    { id: r.id, organizationId: r.organizationId, revision: r.revision ?? { $exists: false } },
-    { ...patch, revision: next.revision, history: [...history, snapshot(next, actor, reason)] },
-  );
-  const credits = (patch.allocationLedger ?? []).slice(r.allocationLedger?.length ?? 0)
-    .filter(e => e.entryType === "BANK_UTR").map(e => e.referenceNumber.trim().toUpperCase());
-  const updated = credits.length ? await db.runTransaction(async () => {
-    await db.lockFinance(r.organizationId);
-    const events = await db.findMany("financeEvents", { organizationId: r.organizationId });
-    const voided = new Set(events.filter(e => e.payload.kind === "REVERSE").map(e => e.payload.target));
-    if (events.some(e => !voided.has(e.id) && ["BANK","RECOVERY"].includes(e.payload.kind)
-        && credits.includes(e.payload.utr))) throw new ConflictException("Credit reserved in finance desk");
-    return persist();
-  }) : await persist();
+  const persist = () =>
+    db.updateOne(
+      "reconciliations",
+      { id: r.id, organizationId: r.organizationId, revision: r.revision ?? { $exists: false } },
+      { ...patch, revision: next.revision, history: [...history, snapshot(next, actor, reason)] },
+    );
+  const credits = (patch.allocationLedger ?? [])
+    .slice(r.allocationLedger?.length ?? 0)
+    .filter((e) => e.entryType === "BANK_UTR")
+    .map((e) => e.referenceNumber.trim().toUpperCase());
+  const updated = credits.length
+    ? await db.runTransaction(async () => {
+        await db.lockFinance(r.organizationId);
+        const events = await db.findMany("financeEvents", { organizationId: r.organizationId });
+        const voided = new Set(
+          events.filter((e) => e.payload.kind === "REVERSE").map((e) => e.payload.target),
+        );
+        if (
+          events.some(
+            (e) =>
+              !voided.has(e.id) &&
+              ["BANK", "RECOVERY"].includes(e.payload.kind) &&
+              credits.includes(e.payload.utr),
+          )
+        )
+          throw new ConflictException("Credit reserved in finance desk");
+        return persist();
+      })
+    : await persist();
   if (!updated) throw new ConflictException("Case changed. Refresh and retry.");
   return view(updated);
 }

@@ -220,7 +220,7 @@ export class InvestigationController {
     return this.append(u, Number(body.revision), async (events, id) => {
       const docs = parseSource(file.buffer.toString("utf8"), platform.data, id);
       const key = (d: (typeof docs)[number]) =>
-        JSON.stringify([d.platform, d.kind, d.po, d.sku, d.ref, d.raw?.lineId?.trim() || ""]);
+        JSON.stringify([d.platform, d.kind, d.po, d.sku, d.ref, d.raw?.gstin?.trim().toUpperCase() || "", d.raw?.lineId?.trim() || ""]);
       const keys = new Set(docs.map(key));
       for (const { payload: p } of events)
         if (p.kind === "source" && p.docs.some((d) => keys.has(key(d))))

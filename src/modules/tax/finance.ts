@@ -21,6 +21,7 @@ export const accounts = {
 type Code = keyof typeof accounts;
 type Line = { code: Code; ledger: string; debit: number; credit: number };
 export const templates = {
+  SALE_SPLIT: "date,platform,gstin,invoice,po,due,amount,igst,cgst,sgst,hsn",
   SALE: "date,platform,gstin,invoice,po,due,amount,igst,cgst,sgst,hsn",
   OPENING: "date,platform,gstin,invoice,po,due,amount",
   RETURN: "date,utr,ref,note",
@@ -52,6 +53,7 @@ export type Row = {
   gstin: string;
   invoice: string;
   po: string;
+  parts?: { po: string; amount: number; igst: number; cgst: number; sgst: number }[];
   due: string;
   amount: number;
   igst: number;
@@ -84,6 +86,7 @@ export type BookEvent = {
 export type Sources = {
   reserved: Set<string>;
   invoices: {
+    gstin?: string;
     id: string;
     platform: string;
     invoice: string;
@@ -143,7 +146,7 @@ export function parseRows(kind: string, csv: string) {
       p.data.length <= 500,
     "Use the exact header and 1–500 complete CSV rows",
   );
-  return p.data.map((cells, i) => {
+  const parsed = p.data.map((cells, i) => {
     const at = "Row " + (i + 2) + ": ";
     check(cells.length === fields.length, at + "wrong column count");
     const r: Record<string, any> = {
@@ -199,6 +202,29 @@ export function parseRows(kind: string, csv: string) {
       );
     return r as Row;
   });
+  if (kind !== "SALE_SPLIT") return parsed;
+  const groups = new Map<string, Row>();
+  for (const r of parsed) {
+    const { po, amount, igst, cgst, sgst } = r;
+    let sale = groups.get(key(r));
+    if (!sale) {
+      sale = { ...r, kind: "SALE", amount: 0, igst: 0, cgst: 0, sgst: 0, parts: [] };
+      groups.set(key(r), sale);
+    }
+    check(
+      sale.date === r.date && sale.due === r.due && sale.hsn === r.hsn,
+      "Split invoice dates and HSN must agree",
+    );
+    check(!sale.parts!.some((x) => x.po === po), "Duplicate PO in split invoice");
+    sale.parts!.push({ po, amount, igst, cgst, sgst });
+    for (const f of ["amount", "igst", "cgst", "sgst"] as const) sale[f] = safe(sale[f] + r[f]);
+    check(!(sale.igst && (sale.cgst || sale.sgst)), "Mixed invoice tax heads");
+  }
+  for (const sale of groups.values()) {
+    check(sale.parts!.length > 1, "Use SALE for a single PO");
+    sale.po = sale.parts!.map((p) => p.po).join(", ");
+  }
+  return [...groups.values()];
 }
 export function active(events: BookEvent[]) {
   const voided = new Set(
@@ -266,10 +292,29 @@ export function append(
   }
   if (sale(r)) {
     check(!source, "Duplicate invoice");
-    const docs = s.invoices.filter((x) => x.platform === r.platform && x.invoice === r.invoice);
+    const candidates = s.invoices.filter(
+      (x) => x.platform === r.platform && x.invoice === r.invoice,
+    );
+    const docs = candidates.filter((x) => !x.gstin || x.gstin === r.gstin);
+    check(
+      !docs.some((d) => !d.gstin) ||
+        !rows.some(
+          (x) =>
+            sale(x) && x.platform === r.platform && x.invoice === r.invoice && x.gstin !== r.gstin,
+        ),
+      "Reused invoice number requires GSTIN on source documents",
+    );
+    check(
+      !docs.some((d) => d.gstin) || !docs.some((d) => !d.gstin),
+      "Mixed GSTIN coverage on source documents",
+    );
     if (docs.length) {
       check(
-        docs.every((x) => x.po === r.po && x.amount !== undefined) &&
+        docs.every((x) => x.amount !== undefined) &&
+          (r.parts ?? [r]).every(
+            (part) =>
+              total(docs.filter((x) => x.po === part.po).map((x) => x.amount!)) === part.amount,
+          ) &&
           total(docs.map((x) => x.amount!)) === r.amount,
         "Source PO or invoice value differs",
       );
@@ -385,16 +430,28 @@ export function append(
       "Receipt already allocated or exceeded",
     );
     r.links.push(b.id);
+    if (source?.payload.parts) check(r.payoutId, "Select a payout for split invoice allocations");
     if (r.payoutId) {
       const p = s.payouts.find((x) => x.id === r.payoutId);
       check(
         p &&
           p.platform === r.platform &&
-          p.po === r.po &&
+          (source?.payload.parts?.some((x) => x.po === p.po) ?? p.po === r.po) &&
           total([...used.filter((x) => x.payoutId === p.id).map((x) => x.amount), r.amount]) <=
             p.amount,
         "Check payout, PO and remaining payout amount",
       );
+      if (source?.payload.parts) {
+        const part = source.payload.parts.find((x) => x.po === p.po)!;
+        const returned = new Set(rows.filter((x) => x.kind === "RETURN").map((x) => x.utr));
+        const paid = used.filter((x) => key(x) === key(r) && x.po === p.po && x.payoutId);
+        check(
+          total([...paid.map((x) => (returned.has(x.utr) ? x.tcs + x.tds : gross(x))), gross(r)]) <=
+            part.amount,
+          "Allocation exceeds invoice PO share",
+        );
+        r.po = p.po;
+      }
       r.links.push(p.id);
     }
     line("CLEARING", r.amount);
@@ -625,6 +682,32 @@ function movements(live: BookEvent[]): BookEvent[] {
     })),
   ]);
 }
+// Final clearing of sales by remittance advice, including returned and reversed payments.
+export function settlementDurations(events: BookEvent[], asOf: string) {
+  const postings = movements(active(events.filter(e => e.payload.date <= asOf)))
+    .sort((a,b)=>a.payload.date.localeCompare(b.payload.date)||a.sequence-b.sequence);
+  const invoices = new Map<string,{platform:string;date:string;balance:number;cleared?:string}>();
+  for (const {payload:r} of postings) {
+    if (!r.invoice) continue;
+    if (r.kind==="SALE") invoices.set(key(r),{platform:r.platform,date:r.date,balance:0});
+    const item=invoices.get(key(r));
+    if (!item) continue;
+    item.balance=safe(item.balance+effect(r));
+    if(item.balance>0) item.cleared=undefined;
+    else if(r.kind==="ADVICE" && !item.cleared) item.cleared=r.date;
+  }
+  return [...invoices.values()].flatMap(x=>x.cleared?[{platform:norm(x.platform),date:x.cleared,days:(Date.parse(x.cleared)-Date.parse(x.date))/86400000}]:[]);
+}
+// Use the same signed postings, split allocations and reversal rules as Finance.
+export function scheduledInvoices(all: BookEvent[], asOf: string, platform?: string) {
+  const live = active(all.filter(e => stamp(e.payload) <= asOf.slice(0,7)));
+  const balances = new Map<string, number>();
+  for (const {payload:r} of movements(live)) {
+    if (r.invoice) balances.set(key(r),safe((balances.get(key(r)) ?? 0)+effect(r)));
+  }
+  return live.filter(({payload:r})=>sale(r) && (!platform || norm(platform)===norm(r.platform)))
+    .map(({id,payload:r})=>({id,platform:r.platform,invoice:r.invoice,gstin:r.gstin,due:r.due,balance:balances.get(key(r)) ?? 0}));
+}
 export function reportBooks(all: BookEvent[], s: Sources, month: string) {
   const events = all.filter((e) => stamp(e.payload) <= month),
     live = active(events),
@@ -680,6 +763,7 @@ export function reportBooks(all: BookEvent[], s: Sources, month: string) {
         invoice: r.invoice,
         gstin: r.gstin,
         po: r.po,
+        parts: r.parts,
         due: r.due,
         amount: r.amount,
         balance,
@@ -700,15 +784,23 @@ export function reportBooks(all: BookEvent[], s: Sources, month: string) {
         ids: group.map((x) => x.id),
       };
     });
+  const candidatesByBalance = new Map<string, string[]>();
+  for (const x of invoices) {
+    if (!x.balance) continue;
+    for (const platform of [x.platform, ""]) {
+      const k = platform + "|" + x.balance;
+      const group = candidatesByBalance.get(k) ?? [];
+      group.push(x.id);
+      candidatesByBalance.set(k, group);
+    }
+  }
   const receipts = live
     .filter((e) => e.payload.kind === "BANK")
     .map((e) => {
       const r = e.payload,
         left = returned.has(r.utr) ? 0 : r.amount - (paid.get(r.utr) || 0);
       const candidates = left
-        ? invoices
-            .filter((x) => x.balance === left && (!r.platform || x.platform === r.platform))
-            .map((x) => x.id)
+        ? (candidatesByBalance.get((r.platform || "") + "|" + left) ?? [])
         : [];
       return {
         id: e.id,

@@ -32,6 +32,36 @@ const scan = z
   .strict();
 const factor = z.number().min(0.1).max(5);
 export const action = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("planning"),
+      sku: tag,
+      moq: qty,
+      pack: qty,
+      analog: tag.optional(),
+      scale: factor,
+      evidence: ref,
+    })
+    .strict(),
+  z
+    .object({ kind: z.literal("route"), city: tag, warehouse: tag.nullable(), evidence: ref })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("vendorReceipt"),
+      supplier: tag,
+      receipt: tag,
+      sku: tag,
+      warehouse: tag,
+      ordered: qty,
+      received: qty,
+      rejected: qty.or(z.literal(0)),
+      due: date,
+      arrived: date,
+      reason: ref.optional(),
+      evidence: ref,
+    })
+    .strict(),
   z.object({ kind: z.literal("accept"), ...order, due: date }),
   z.object({ kind: z.literal("reject"), ...order }),
   z.object({ kind: z.literal("revise"), ...order, due: date }),
@@ -164,7 +194,7 @@ export function eanValid(s: string) {
     [...s].reduce((v, n, i) => v + Number(n) * (i % 2 ? 3 : 1), 0) % 10 === 0
   );
 }
-function cardFor(po: PO, cards: RateCard[], when: string) {
+function cardFor(po: Pick<PO, "platform" | "internalSku">, cards: RateCard[], when: string) {
   const matching = cards
     .filter(
       (c) =>
@@ -178,7 +208,11 @@ function cardFor(po: PO, cards: RateCard[], when: string) {
     matching.find((x) => norm(x.categoryOrSku) === "DEFAULT"),
   ];
 }
-function threshold(po: PO, cards: RateCard[], when: string) {
+export function threshold(
+  po: Pick<PO, "platform" | "internalSku">,
+  cards: RateCard[],
+  when: string,
+) {
   const [sku, base] = cardFor(po, cards, when);
   return (
     sku?.minShelfLifePct ??
@@ -186,7 +220,7 @@ function threshold(po: PO, cards: RateCard[], when: string) {
     { Blinkit: 70, Zepto: 65, Instamart: 65, Minutes: 60, BigBasket: null }[po.platform]
   );
 }
-function remaining(l: Lot, at: string) {
+export function remaining(l: Lot, at: string) {
   const span = days(l.expiryDate, l.manufacturedDate);
   return span > 0 && l.manufacturedDate <= today()
     ? Math.max(0, Math.floor((days(l.expiryDate, at) * 100) / span))
@@ -498,6 +532,28 @@ export function change(
         }
       }
     }
+  } else if (input.kind === "vendorReceipt") {
+    check(
+      input.rejected <= input.received && input.arrived <= now && (!input.rejected || input.reason),
+      "Check receipt date, rejected units and reason",
+    );
+    check(
+      !d.supplyEvents.some(
+        ({ payload: { input: a } }) =>
+          a.kind === "vendorReceipt" &&
+          a.supplier === input.supplier &&
+          a.receipt === input.receipt &&
+          a.sku === input.sku,
+      ),
+      "This supplier receipt line is already recorded",
+    );
+  } else if (input.kind === "planning") {
+    check(input.sku !== input.analog, "Choose a different reference SKU");
+  } else if (input.kind === "route") {
+    check(
+      !input.warehouse || [...bins.values()].some((b) => b.warehouse === input.warehouse),
+      "Choose a warehouse in the inventory ledger",
+    );
   } else if (input.kind === "demand")
     check(input.date <= now, "Future demand is not actual history");
   else check(input.until >= now, "Choose a current or future plan end");
@@ -672,7 +728,8 @@ export function report(d: Data, finance: boolean) {
     const plan = plans.get(sku),
       daily = new Map<string, number>();
     for (const x of lines.filter((x) => norm(x.sku) === sku && x.state !== "Rejected")) {
-      const date = x.versions.find((v) => v.id === x.id)?.created.slice(0, 10);
+      const created = x.versions.find((v) => v.id === x.id)?.created;
+      const date = created && new Date(Date.parse(created) + 19800000).toISOString().slice(0, 10);
       if (date) daily.set(date, safe((daily.get(date) ?? 0) + x.qty));
     }
     for (const [date, n] of history.get(sku) ?? []) daily.set(date, n);

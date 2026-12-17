@@ -1,4 +1,4 @@
-import { open } from "../../common/finance";
+import { hours, open } from "../../common/finance";
 import { Injectable } from "@nestjs/common";
 import JSZip from "jszip";
 import PDFDocument from "pdfkit";
@@ -32,11 +32,14 @@ export class EvidenceService {
       ["Expected Payout (INR)", String(item.expectedPayoutInr)],
       ["Actual Payout (INR)", String(item.actualPayoutInr)],
       ["Recoverable Claim (INR)", String(open(item))],
-      ["Dispute Window Remaining (Hours)", String(item.deadlineHours)],
+      ["Dispute Window Remaining (Hours)", String(hours(item))],
       ["Archive Batch ID", item.batchId],
       ["Source Row Number", String(item.sourceRowNumber)],
       ["Parser Version", item.parserVersion],
       ["Claim Status", item.status],
+      ["Claim ID", item.id],
+      ["Exported At (UTC)", new Date().toISOString()],
+      ["Dispute Deadline (UTC)", item.slaExpiresAt ?? new Date(Date.parse(item.createdAt) + item.deadlineHours * 3600000).toISOString()],
     ];
     const csv = rows
       .map((r) => r.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
@@ -95,7 +98,7 @@ export class EvidenceService {
         ["SKU Code & Description", `${item.internalSku} — ${item.sku}`],
         ["Discrepancy Classified", item.issueType],
         ["Recoverable Claim Value", inr(open(item))],
-        ["SLA Dispute Window Left", `${item.deadlineHours} hours remaining`],
+        ["SLA Dispute Window Left", `${hours(item)} hours remaining`],
       ];
 
       let y = 144;
