@@ -118,7 +118,18 @@ export type AuditAction =
   | "PLATFORM_SUPER_ADMIN_BOOTSTRAPPED"
   | "PLATFORM_MFA_RESET"
   | "PLATFORM_MIGRATION_APPLIED"
-  | "PLATFORM_MIGRATION_ROLLED_BACK";
+  | "PLATFORM_MIGRATION_ROLLED_BACK"
+  | "PLATFORM_ORG_UPDATED"
+  | "PLATFORM_ORG_SUSPENDED"
+  | "PLATFORM_ORG_UNSUSPENDED"
+  | "PLATFORM_CUSTOMER_SESSIONS_REVOKED"
+  | "PLATFORM_STAFF_INVITED"
+  | "PLATFORM_STAFF_ROLE_CHANGED"
+  | "PLATFORM_STAFF_DEACTIVATED"
+  | "PLATFORM_STAFF_ACTIVATED"
+  | "PLATFORM_INVOICE_REFUNDED"
+  | "PLATFORM_AUDIT_EXPORTED"
+  | "PLATFORM_AUDIT_CHAIN_VERIFIED";
 
 export interface RateCard {
   id: string;
@@ -716,9 +727,12 @@ export interface SubscriptionInvoice {
   razorpayOrderId: string;
   razorpayPaymentId?: string;
   invoiceNumber: string;
-  status: "PAID" | "PENDING" | "FAILED";
+  status: "PAID" | "PENDING" | "FAILED" | "REFUNDED";
   issuedAt: string;
   paidAt?: string;
+  refundedAt?: string;
+  refundReason?: string;
+  refundedByPlatformUserId?: string;
 }
 
 export interface BackgroundJob {

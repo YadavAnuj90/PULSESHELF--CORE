@@ -21,6 +21,7 @@ import { SimulatorModule } from "./modules/simulator/simulator.module";
 import { SkusModule } from "./modules/skus/skus.module";
 import { StorageModule } from "./modules/storage/storage.module";
 import { PlatformAuthModule } from "./modules/platform-auth/platform-auth.module";
+import { PlatformAdminModule } from "./modules/platform-admin/platform-admin.module";
 import { TaxModule } from "./modules/tax/tax.module";
 import { TeamModule } from "./modules/team/team.module";
 import { WorkspaceModule } from "./modules/workspace/workspace.module";
@@ -50,6 +51,7 @@ import { WorkspaceModule } from "./modules/workspace/workspace.module";
     LeadsModule,
     AiIntelligenceModule,
     PlatformAuthModule,
+    PlatformAdminModule,
   ],
   providers: [
     {
