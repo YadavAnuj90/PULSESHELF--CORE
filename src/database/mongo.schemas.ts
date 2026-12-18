@@ -554,12 +554,22 @@ export const AuditLogMongoSchema = new Schema(
   {
     id: { type: String, required: true, unique: true },
     organizationId: { type: String, required: true, index: true },
-    prevHash:String,entryHash:String,actorUserId: { type: String, required: true },
+    sequence: { type: Number },
+    actorType: { type: String, enum: ["platform", "customer", "system"] },
+    actorId: { type: String },
+    orgId: { type: String },
+    workspaceId: { type: String },
+    prevHash: String,
+    entryHash: String,
+    actorUserId: { type: String, required: true },
     actorEmail: { type: String, required: true },
     actorRole: { type: String, required: true },
     action: { type: String, required: true },
     resourceType: { type: String, required: true },
     resourceId: { type: String },
+    reason: { type: String },
+    ip: { type: String },
+    userAgent: { type: String },
     details: { type: Schema.Types.Mixed },
     createdAt: { type: String, required: true },
   },
@@ -567,6 +577,7 @@ export const AuditLogMongoSchema = new Schema(
 );
 AuditLogMongoSchema.index({ organizationId: 1, createdAt: -1 });
 AuditLogMongoSchema.index({ organizationId: 1, action: 1, createdAt: -1 });
+AuditLogMongoSchema.index({ organizationId: 1, sequence: 1 }, { unique: true, sparse: true });
 
 export const UserModel = models.User || model("User", UserMongoSchema);
 OrganizationMongoSchema.index({pinNext:1},{sparse:true});
@@ -937,3 +948,98 @@ const aiDecisionSchema = new Schema(
 aiDecisionSchema.index({organizationId:1,targetId:1,actionType:1,status:1});
 aiDecisionSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
 export const AiDecisionModel = models.AiDecision || model("AiDecision", aiDecisionSchema);
+
+// --- L0 Platform Identity Collections (strictly isolated from customer users) ---
+
+export const PlatformUserMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    email: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    passwordHash: { type: String, default: "" },
+    role: {
+      type: String,
+      enum: ["super_admin", "support", "billing", "engineer_readonly"],
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["ACTIVE", "INVITED", "DISABLED"],
+      required: true,
+      index: true,
+    },
+    mfaSecretEnc: { type: String },
+    pendingMfaSecretEnc: { type: String },
+    pendingMfaExpiresAt: { type: String },
+    mfaEnabled: { type: Boolean, default: false },
+    lastTotpStep: { type: Number },
+    backupCodesHashed: { type: [String], default: [] },
+    tokenVersion: { type: Number, default: 1 },
+    createdBy: { type: String, required: true },
+    createdAt: { type: String, required: true },
+    lastLoginAt: { type: String },
+    failedAttempts: { type: Number, default: 0 },
+    lockedUntil: { type: String },
+    migrationTag: { type: String },
+  },
+  { versionKey: false, collection: "platform_users" },
+);
+export const PlatformUserModel =
+  models.PlatformUser || model("PlatformUser", PlatformUserMongoSchema);
+
+export const PlatformInviteMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    tokenHash: { type: String, required: true, unique: true },
+    email: { type: String, required: true, index: true },
+    role: {
+      type: String,
+      enum: ["super_admin", "support", "billing", "engineer_readonly"],
+      required: true,
+    },
+    expiresAt: { type: String, required: true },
+    usedAt: { type: String },
+    revokedAt: { type: String },
+    createdBy: { type: String, required: true },
+    createdAt: { type: String, required: true },
+    migrationTag: { type: String },
+  },
+  { versionKey: false, collection: "platform_invites" },
+);
+export const PlatformInviteModel =
+  models.PlatformInvite || model("PlatformInvite", PlatformInviteMongoSchema);
+
+export const PlatformSessionMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    userId: { type: String, required: true, index: true },
+    createdAt: { type: String, required: true },
+    lastSeenAt: { type: String, required: true },
+    absoluteExpiresAt: { type: String, required: true },
+    ip: { type: String, required: true },
+    userAgent: { type: String, required: true },
+    revokedAt: { type: String },
+  },
+  { versionKey: false, collection: "platform_sessions" },
+);
+PlatformSessionMongoSchema.index({ userId: 1, revokedAt: 1 });
+export const PlatformSessionModel =
+  models.PlatformSession || model("PlatformSession", PlatformSessionMongoSchema);
+
+export const PlatformMfaChallengeMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    tokenHash: { type: String, required: true, unique: true },
+    userId: { type: String, required: true, index: true },
+    kind: { type: String, enum: ["verify", "enroll"], required: true },
+    attempts: { type: Number, default: 0 },
+    maxAttempts: { type: Number, default: 5 },
+    expiresAt: { type: String, required: true },
+    usedAt: { type: String },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "platform_mfa_challenges" },
+);
+export const PlatformMfaChallengeModel =
+  models.PlatformMfaChallenge ||
+  model("PlatformMfaChallenge", PlatformMfaChallengeMongoSchema);

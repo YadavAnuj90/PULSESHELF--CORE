@@ -22,7 +22,6 @@ import { configureApp } from "../src/app.setup";
 import { ENV } from "../src/config/env.config";
 import { ROLES_KEY } from "../src/common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../src/common/guards/jwt-auth.guard";
-import { SuperAdminGuard } from "../src/common/guards/superadmin.guard";
 import { sha256Hex } from "../src/common/utils/crypto.util";
 import { DatabaseService } from "../src/database/database.service";
 import { runPendingInvitesMigration } from "../scripts/migrate-pending-invites";
@@ -214,7 +213,7 @@ describe("PHASE 0.5 Security Hotfix Regression Suite", () => {
   describe("(3) Enforce org.suspended in Developer API eligible()", () => {
     it("blocks API key, existing OAuth bearer token, and OAuth token exchange when org.suspended is true", async () => {
       const apiKeyClient = await request(app.getHttpServer())
-        .post("/api/platform")
+        .post("/api/enterprise/group")
         .set("Authorization", `Bearer ${founderToken}`)
         .send({
           revision: 0,
@@ -230,7 +229,7 @@ describe("PHASE 0.5 Security Hotfix Regression Suite", () => {
       const rawApiKey = `${apiKeyClient.body.id}.${apiKeyClient.body.secret}`;
 
       const oauthClient = await request(app.getHttpServer())
-        .post("/api/platform")
+        .post("/api/enterprise/group")
         .set("Authorization", `Bearer ${founderToken}`)
         .send({
           revision: apiKeyClient.body.revision,
@@ -308,7 +307,6 @@ describe("PHASE 0.5 Security Hotfix Regression Suite", () => {
 
           const classGuards: unknown[] =
             Reflect.getMetadata("__guards__", metatype) ?? [];
-          if (classGuards.includes(SuperAdminGuard)) continue;
 
           const prototype = Object.getPrototypeOf(instance);
           for (const methodName of scanner.getAllMethodNames(prototype)) {
@@ -321,7 +319,6 @@ describe("PHASE 0.5 Security Hotfix Regression Suite", () => {
             const allGuards = [...classGuards, ...methodGuards];
 
             if (!allGuards.includes(JwtAuthGuard)) continue;
-            if (allGuards.includes(SuperAdminGuard)) continue;
 
             const roles = reflector.getAllAndOverride<string[]>(ROLES_KEY, [
               handler,

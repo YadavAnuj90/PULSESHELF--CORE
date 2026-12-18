@@ -54,10 +54,10 @@ describe("Enterprise platform", () => {
       .post("/api/" + path)
       .set("Authorization", auth);
 
-  const read = async () => (await get("platform").expect(200)).body;
+  const read = async () => (await get("enterprise/group").expect(200)).body;
   const write = async (command: object, expected = 201) =>
     (
-      await post("platform")
+      await post("enterprise/group")
         .send({ revision: (await read()).revision, command })
         .expect(expected)
     ).body;
@@ -151,7 +151,7 @@ describe("Enterprise platform", () => {
       note: "Checked",
     };
     await write({ ...decision, version: "stale" }, 409);
-    const save = () => post("platform").send({ revision: x.revision, command: decision });
+    const save = () => post("enterprise/group").send({ revision: x.revision, command: decision });
     expect((await Promise.all([save(), save()])).map((r) => r.status).sort()).toEqual([201, 409]);
     expect((await read()).flows[0].status).toBe("Approved");
     await write({ ...command, op: "%" });

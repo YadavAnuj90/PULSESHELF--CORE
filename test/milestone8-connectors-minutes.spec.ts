@@ -166,9 +166,9 @@ describe("PulseShelf Deep Milestone 8 — Zero-Touch Zoho/Tally Push, Minutes Ad
     expect(createZoho.body.connection.maskedSecret).toBe("••••3210");
     expect(createZoho.body.connection.encryptedConfig).toBeUndefined();
 
-    // Verify encrypted at rest in DB
+    // Verify encrypted at rest in DB using independent KMS v2 key ID envelope
     const dbRec = await db.findOne("erpConnections", { id: zohoConnId });
-    expect(dbRec?.encryptedConfig.startsWith("v1:")).toBe(true);
+    expect(dbRec?.encryptedConfig.startsWith("kms-v2:")).toBe(true);
     expect(dbRec?.encryptedConfig).not.toContain(rawZohoSecret);
     const decrypted = JSON.parse(decryptSecret(dbRec!.encryptedConfig)) as {
       secretToken: string;

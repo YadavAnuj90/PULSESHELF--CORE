@@ -34,6 +34,10 @@ import {
   OrganizationModel,
   PayoutRecordModel,
   PilotLeadModel,
+  PlatformInviteModel,
+  PlatformMfaChallengeModel,
+  PlatformSessionModel,
+  PlatformUserModel,
   PoRecordModel,
   PromoEventModel,
   RateCardModel,
@@ -112,6 +116,10 @@ const EMPTY_DB: DatabaseSchema = {
   contactMessages: [],
   scans: [],
   auditLogs: [],
+  platformUsers: [],
+  platformInvites: [],
+  platformSessions: [],
+  platformMfaChallenges: [],
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -157,6 +165,10 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   contactMessages: ContactMessageModel,
   scans: LeakageScanModel,
   auditLogs: AuditLogModel,
+  platformUsers: PlatformUserModel,
+  platformInvites: PlatformInviteModel,
+  platformSessions: PlatformSessionModel,
+  platformMfaChallenges: PlatformMfaChallengeModel,
 };
 
 function stripMongoInternal<T>(doc: Record<string, unknown> | null | undefined): T | null {
@@ -353,6 +365,10 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       scans: parsed.scans ?? [],
       auditLogs: parsed.auditLogs ?? [],
       aiDecisions: parsed.aiDecisions ?? [],
+      platformUsers: parsed.platformUsers ?? [],
+      platformInvites: parsed.platformInvites ?? [],
+      platformSessions: parsed.platformSessions ?? [],
+      platformMfaChallenges: parsed.platformMfaChallenges ?? [],
     };
   }
 

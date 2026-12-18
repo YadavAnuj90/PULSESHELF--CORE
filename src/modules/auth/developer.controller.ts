@@ -15,7 +15,13 @@ import { ApiTags, ApiOperation, ApiOkResponse } from "@nestjs/swagger";
 import type { Response } from "express";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseService } from "../../database/database.service";
-import { sha256Hex, randomToken, decryptSecret } from "../../common/utils/crypto.util";
+import {
+  sha256Hex,
+  randomToken,
+  decryptSecret,
+  signDeveloperJwt,
+  verifyDeveloperJwt,
+} from "../../common/utils/crypto.util";
 import {
   append,
   events,
@@ -119,39 +125,66 @@ export class DeveloperController {
     before?: string,
     upload?: unknown,
   ) {
-    const [id, secret, ...extra] = raw.split(".");
-    if (
-      !z.string().uuid().safeParse(id).success ||
-      !secret ||
-      extra.length ||
-      !/^[a-f0-9]{64}$/.test(secret)
-    )
-      throw invalid();
-    const ref = await this.db.findOne("platformEvents", { id });
-    if (
-      !ref?.vault ||
-      ref.payload.kind !== (type === "token" ? "token" : "client") ||
-      !timingSafeEqual(Buffer.from(sha256Hex(secret)), Buffer.from(ref.vault))
-    )
-      throw invalid();
+    let id = "";
+    let ref: Awaited<ReturnType<DatabaseService["findOne"]>> | null = null;
+    if (type === "token") {
+      const devClaims = verifyDeveloperJwt(raw);
+      if (!devClaims?.jti) throw invalid();
+      id = devClaims.jti;
+      ref = await this.db.findOne("platformEvents", { id });
+      if (
+        !ref?.vault ||
+        ref.payload.kind !== "token" ||
+        !timingSafeEqual(Buffer.from(sha256Hex(raw)), Buffer.from(ref.vault))
+      ) {
+        throw invalid();
+      }
+    } else {
+      const [keyId, secret, ...extra] = raw.split(".");
+      if (
+        !z.string().uuid().safeParse(keyId).success ||
+        !secret ||
+        extra.length ||
+        !/^[a-f0-9]{64}$/.test(secret)
+      ) {
+        throw invalid();
+      }
+      id = keyId;
+      ref = await this.db.findOne("platformEvents", { id });
+      if (
+        !ref?.vault ||
+        ref.payload.kind !== "client" ||
+        !timingSafeEqual(Buffer.from(sha256Hex(secret)), Buffer.from(ref.vault))
+      ) {
+        throw invalid();
+      }
+    }
     const orgId = ref.organizationId;
     return this.db.runTransaction(async () => {
       await this.db.lockFinance(orgId);
       const all = await events(this.db, orgId);
-      const parent = ref.payload.kind === "token" ? ref.payload.client : id;
+      const parent = ref!.payload.kind === "token" ? ref!.payload.client : id;
       const e = records(live(all), "client").find((x) => x.id === parent);
       if (
         !e ||
         e.payload.mode !== (type === "key" ? "key" : "oauth") ||
-        (ref.payload.kind === "token" && ref.payload.expires <= Date.now())
+        (ref!.payload.kind === "token" && ref!.payload.expires <= Date.now())
       )
         throw invalid();
       await eligible(this.db, orgId, e, e.payload.sandbox);
       if (scope !== undefined && scope !== e.payload.scope)
         throw new ForbiddenException("Scope denied");
       if (type === "oauth") {
-        const token = randomToken(32),
-          key = randomUUID();
+        const key = randomUUID();
+        const token = signDeveloperJwt(
+          {
+            sub: parent,
+            orgId,
+            jti: key,
+            scope: e.payload.scope,
+          },
+          3600,
+        );
         await append(
           this.db,
           orgId,
@@ -162,7 +195,7 @@ export class DeveloperController {
           key,
         );
         return {
-          access_token: key + "." + token,
+          access_token: token,
           token_type: "Bearer",
           expires_in: 3600,
           scope: e.payload.scope,

@@ -6,6 +6,11 @@ import {
 const VALID_PROD_CFG: BootConfigInput = {
   nodeEnv: "production",
   jwtSecret: "9f3d82c7a1b04e688f92e1a4c567d8e0b2a3c4d5e6f70819",
+  platformJwtSecret: "4b8c19e2f3a07d518c2e4f6a9d0b1c3e5f7a8b9c0d1e2f3a",
+  developerJwtSecret: "7e1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+  kmsMasterKey: "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+  identityKey: "6f5e4d3c2b1a0987654321fedcba9876543210abcdef1234",
+  redisUrl: "redis://:strong-prod-redis-pass@127.0.0.1:6379",
   corsOrigins: ["https://app.pulseshelf.in"],
   dbDriver: "mongodb",
   mongodbUri: "mongodb+srv://cluster.pulseshelf.mongodb.net/pulseshelf",

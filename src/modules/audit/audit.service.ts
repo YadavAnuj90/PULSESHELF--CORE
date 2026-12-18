@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
 import { DatabaseService } from "../../database/database.service";
-import type { AuditAction, AuditLog, User } from "../../database/database.types";
+import type { AuditAction, AuditActorType, AuditLog, User } from "../../database/database.types";
 
 function canonicalJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
@@ -38,6 +38,11 @@ function computeAuditHash(
 
 @Injectable()
 export class AuditService {
+  private readonly failureAuditBuckets = new Map<
+    string,
+    { count: number; windowStart: number; throttledLogged: boolean }
+  >();
+
   constructor(private readonly db: DatabaseService) {}
 
   async record(input: {
@@ -47,6 +52,11 @@ export class AuditService {
     resourceType: string;
     resourceId?: string;
     details?: Record<string, unknown>;
+    actorType?: AuditActorType;
+    workspaceId?: string;
+    reason?: string;
+    ip?: string;
+    userAgent?: string;
   }): Promise<AuditLog> {
     return this.db.runTransaction(async()=>{
       await this.db.lockAudit(input.organizationId);
@@ -56,6 +66,7 @@ export class AuditService {
         { sort: { createdAt: -1 }, limit: 1 }
       );
       const prevHash = latest?.entryHash ?? "GENESIS";
+      const sequence = (latest?.sequence ?? 0) + 1;
       // Two events in the same command may have the same wall-clock millisecond.
       const createdAt = new Date(Math.max(Date.now(),latest ? Date.parse(latest.createdAt)+1 : 0)).toISOString();
 
@@ -71,12 +82,20 @@ export class AuditService {
       const entry: AuditLog = {
         id: `aud_${randomToken(8)}`,
         organizationId: input.organizationId,
+        sequence,
+        actorType: input.actorType ?? "customer",
+        actorId: input.actor.id,
+        ...(input.organizationId !== "PLATFORM" ? { orgId: input.organizationId } : {}),
+        ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
         actorUserId: input.actor.id,
         actorEmail: input.actor.email,
         actorRole: input.actor.role,
         action: input.action,
         resourceType: input.resourceType,
         ...(input.resourceId ? { resourceId: input.resourceId } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.ip ? { ip: input.ip } : {}),
+        ...(input.userAgent ? { userAgent: input.userAgent } : {}),
         ...(input.details ? { details: input.details } : {}),
         prevHash,
         entryHash,
@@ -85,6 +104,95 @@ export class AuditService {
       await this.db.insertOne("auditLogs", entry, { prepend: true });
       return entry;
     });
+  }
+
+  async recordPlatformEvent(input: {
+    actor: Pick<User, "id" | "email"> & { role: string };
+    action: AuditAction;
+    resourceType: string;
+    resourceId?: string;
+    orgId?: string;
+    reason?: string;
+    ip?: string;
+    userAgent?: string;
+    details?: Record<string, unknown>;
+  }): Promise<AuditLog> {
+    return this.record({
+      organizationId: "PLATFORM",
+      actorType: "platform",
+      actor: input.actor,
+      action: input.action,
+      resourceType: input.resourceType,
+      resourceId: input.resourceId,
+      reason: input.reason,
+      ip: input.ip,
+      userAgent: input.userAgent,
+      details: {
+        ...(input.orgId ? { targetOrgId: input.orgId } : {}),
+        ...(input.details ?? {}),
+      },
+    });
+  }
+
+  /**
+   * Rate-limits authentication failure audit appends per (ip, accountKey) within a 60s window
+   * so repeated brute-force bursts cannot flood the serialized platform audit chain.
+   */
+  async recordPlatformFailureEvent(input: {
+    ip: string;
+    accountKey: string;
+    actor: Pick<User, "id" | "email"> & { role: string };
+    action: AuditAction;
+    resourceType: string;
+    reason?: string;
+    userAgent?: string;
+    details?: Record<string, unknown>;
+  }): Promise<AuditLog | null> {
+    const key = `${input.ip}::${input.accountKey.trim().toLowerCase()}`;
+    const now = Date.now();
+    const windowMs = 60_000;
+    const maxFailureAuditsPerWindow = 5;
+
+    let bucket = this.failureAuditBuckets.get(key);
+    if (!bucket || now - bucket.windowStart >= windowMs) {
+      bucket = { count: 0, windowStart: now, throttledLogged: false };
+    }
+    bucket.count += 1;
+    this.failureAuditBuckets.set(key, bucket);
+
+    // Opportunistic prune to keep map bounded
+    if (this.failureAuditBuckets.size > 2000) {
+      for (const [k, v] of this.failureAuditBuckets.entries()) {
+        if (now - v.windowStart >= windowMs) this.failureAuditBuckets.delete(k);
+      }
+    }
+
+    if (bucket.count <= maxFailureAuditsPerWindow) {
+      return this.recordPlatformEvent({
+        actor: input.actor,
+        action: input.action,
+        resourceType: input.resourceType,
+        reason: input.reason,
+        ip: input.ip,
+        userAgent: input.userAgent,
+        details: input.details,
+      });
+    }
+
+    if (!bucket.throttledLogged) {
+      bucket.throttledLogged = true;
+      return this.recordPlatformEvent({
+        actor: input.actor,
+        action: "PLATFORM_AUTH_FAILURE_THROTTLED",
+        resourceType: input.resourceType,
+        reason: "Rate-limiting repetitive authentication failure audit writes for this source",
+        ip: input.ip,
+        userAgent: input.userAgent,
+        details: { suppressedWindowMs: windowMs, threshold: maxFailureAuditsPerWindow },
+      });
+    }
+
+    return null;
   }
 
   async verifyAuditChain(organizationId: string): Promise<{

@@ -15,7 +15,7 @@ import type {
   User,
 } from "../../database/database.types";
 import { sha256Hex, verifyJwt } from "../utils/crypto.util";
-import { canRoleViewCogs, resolveEffectiveRole, resolveIsSuperAdmin } from "../utils/rbac.util";
+import { canRoleViewCogs, resolveEffectiveRole } from "../utils/rbac.util";
 
 export interface AuthenticatedRequest extends Request {
   user?: User;
@@ -76,11 +76,11 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     const effectiveRole = resolveEffectiveRole(user, org);
-    const area = Reflect.getMetadata("path", context.getClass()) as string;
+    const rawArea = Reflect.getMetadata("path", context.getClass()) as string;
+    const area = rawArea === "enterprise/group" ? "platform" : rawArea;
     const route = Reflect.getMetadata("path", context.getHandler()) as string;
     if (
       org.suspended &&
-      area !== "superadmin" &&
       !(area === "auth" && (route === "me" || route === "logout")) &&
       !(area === "workspace" && route === "switch")
     ) {

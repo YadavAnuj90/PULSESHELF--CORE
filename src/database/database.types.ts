@@ -101,7 +101,24 @@ export type AuditAction =
   | "AI_AGREEMENT_ANALYZED"
   | "AI_ACCURACY_EVALUATED"
   | "SUPERADMIN_WORKSPACE_UPDATED"
-  | "SUPERADMIN_SESSIONS_REVOKED";
+  | "SUPERADMIN_SESSIONS_REVOKED"
+  | "PLATFORM_LOGIN_SUCCESS"
+  | "PLATFORM_LOGIN_FAILED"
+  | "PLATFORM_AUTH_FAILURE_THROTTLED"
+  | "PLATFORM_MFA_ENROLLED"
+  | "PLATFORM_MFA_VERIFIED"
+  | "PLATFORM_MFA_FAILED"
+  | "PLATFORM_LOGOUT"
+  | "PLATFORM_SESSION_REVOKED"
+  | "PLATFORM_REAUTH_SUCCESS"
+  | "PLATFORM_REAUTH_FAILED"
+  | "PLATFORM_PASSWORD_CHANGED"
+  | "PLATFORM_BACKUP_CODES_REGENERATED"
+  | "PLATFORM_INVITE_ACCEPTED"
+  | "PLATFORM_SUPER_ADMIN_BOOTSTRAPPED"
+  | "PLATFORM_MFA_RESET"
+  | "PLATFORM_MIGRATION_APPLIED"
+  | "PLATFORM_MIGRATION_ROLLED_BACK";
 
 export interface RateCard {
   id: string;
@@ -124,18 +141,88 @@ export interface RateCard {
   updatedAt: string;
 }
 
+export type AuditActorType = "platform" | "customer" | "system";
+
 export interface AuditLog {
   id: string;
   organizationId: string;
+  sequence?: number;
+  actorType?: AuditActorType;
+  actorId?: string;
+  orgId?: string;
+  workspaceId?: string;
   actorUserId: string;
   actorEmail: string;
   actorRole: string;
   action: AuditAction;
   resourceType: string;
   resourceId?: string;
+  reason?: string;
+  ip?: string;
+  userAgent?: string;
   details?: Record<string, unknown>;
   prevHash?: string;
   entryHash?: string;
+  createdAt: string;
+}
+
+export type PlatformRole = "super_admin" | "support" | "billing" | "engineer_readonly";
+
+export interface PlatformUser {
+  id: string;
+  email: string;
+  name: string;
+  passwordHash: string;
+  role: PlatformRole;
+  status: "ACTIVE" | "INVITED" | "DISABLED";
+  mfaSecretEnc?: string;
+  pendingMfaSecretEnc?: string;
+  pendingMfaExpiresAt?: string;
+  mfaEnabled: boolean;
+  lastTotpStep?: number;
+  backupCodesHashed: string[];
+  tokenVersion: number;
+  createdBy: string;
+  createdAt: string;
+  lastLoginAt?: string;
+  failedAttempts: number;
+  lockedUntil?: string;
+  migrationTag?: string;
+}
+
+export interface PlatformInvite {
+  id: string;
+  tokenHash: string;
+  email: string;
+  role: PlatformRole;
+  expiresAt: string;
+  usedAt?: string;
+  revokedAt?: string;
+  createdBy: string;
+  createdAt: string;
+  migrationTag?: string;
+}
+
+export interface PlatformSession {
+  id: string;
+  userId: string;
+  createdAt: string;
+  lastSeenAt: string;
+  absoluteExpiresAt: string;
+  ip: string;
+  userAgent: string;
+  revokedAt?: string;
+}
+
+export interface PlatformMfaChallenge {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  kind: "verify" | "enroll";
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: string;
+  usedAt?: string;
   createdAt: string;
 }
 
@@ -942,10 +1029,15 @@ export interface DatabaseSchema {
   contactMessages: ContactMessage[];
   scans: LeakageScan[];
   auditLogs: AuditLog[];
+  platformUsers: PlatformUser[];
+  platformInvites: PlatformInvite[];
+  platformSessions: PlatformSession[];
+  platformMfaChallenges: PlatformMfaChallenge[];
 }
 
 export interface SessionPayload {
-  jti?:string
+  jti?: string;
+  aud?: "customer" | "platform" | "developer";
   sub: string;
   email: string;
   role: UserRole;

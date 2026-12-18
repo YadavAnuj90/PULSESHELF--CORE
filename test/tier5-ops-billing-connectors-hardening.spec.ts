@@ -121,7 +121,7 @@ describe("Tier 1.5 / Priority #5 (Final Tier) — Connectors, Billing, Simulator
     expect(decryptSecret(JSON.stringify(envelope))).toBe("my-zoho-secret-token");
 
     const encrypted = encryptSecret("my-zoho-secret-token", 1);
-    expect(encrypted.startsWith("v1:")).toBe(true);
+    expect(encrypted.startsWith("kms-v2:")).toBe(true);
     expect(decryptSecret(encrypted)).toBe("my-zoho-secret-token");
 
     // Save a connector for cross-tenant test

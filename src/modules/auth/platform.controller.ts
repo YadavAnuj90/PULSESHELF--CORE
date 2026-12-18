@@ -44,7 +44,7 @@ function aggregate(rows: ({ values: Values } & Record<string, unknown>)[], key: 
 }
 @ApiTags("Enterprise platform")
 @ApiAuthSecurity()
-@Controller("platform")
+@Controller("enterprise/group")
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles("founder", "ca")
 export class PlatformController {

@@ -20,7 +20,7 @@ import { ScannerModule } from "./modules/scanner/scanner.module";
 import { SimulatorModule } from "./modules/simulator/simulator.module";
 import { SkusModule } from "./modules/skus/skus.module";
 import { StorageModule } from "./modules/storage/storage.module";
-import { SuperAdminModule } from "./modules/superadmin/superadmin.module";
+import { PlatformAuthModule } from "./modules/platform-auth/platform-auth.module";
 import { TaxModule } from "./modules/tax/tax.module";
 import { TeamModule } from "./modules/team/team.module";
 import { WorkspaceModule } from "./modules/workspace/workspace.module";
@@ -49,7 +49,7 @@ import { WorkspaceModule } from "./modules/workspace/workspace.module";
     ScannerModule,
     LeadsModule,
     AiIntelligenceModule,
-    SuperAdminModule,
+    PlatformAuthModule,
   ],
   providers: [
     {

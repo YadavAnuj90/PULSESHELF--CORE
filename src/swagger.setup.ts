@@ -67,7 +67,7 @@ export function buildSwaggerDocument(app: INestApplication): OpenAPIObject {
     .addTag("Leads", "Public pilot audit requests and contact inquiries")
     .addTag("Scanner", "Public unauthenticated settlement CSV leakage scanner")
     .addTag("Audit Logs", "Append-only hash-chained audit trail queries and formula-safe CSV export")
-    .addTag("SuperAdmin", "Zero-trust platform operator plane: tenant governance, MRR/billing, session kill-switch, and infra telemetry")
+    .addTag("Platform Auth", "Isolated L0 platform operator identity, mandatory MFA, sessions, and re-authentication")
     .build();
 
   return SwaggerModule.createDocument(app, config, {

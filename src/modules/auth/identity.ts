@@ -26,28 +26,93 @@ import type { User } from "../../database/database.types";
 import { DatabaseService } from "../../database/database.service";
 import { AuditService } from "../audit/audit.service";
 
-const key = () =>
-  createHash("sha256")
-    .update("identity-v1/" + (process.env.IDENTITY_KEY || ENV.jwtSecret))
-    .digest();
-function seal(s: string, id: string) {
-  const iv = randomBytes(12),
-    cipher = createCipheriv("aes-256-gcm", key(), iv);
+const legacyKey = (secret: string) =>
+  createHash("sha256").update("identity-v1/" + secret).digest();
+
+const v2Key = (identityKey: string, keyId: string) =>
+  createHash("sha256").update(`identity-v2/${keyId}/${identityKey}`).digest();
+
+export function isLegacyIdentityCiphertext(value: string): boolean {
+  return Boolean(value) && !value.startsWith("id-v2:");
+}
+
+export function sealIdentityV2(
+  s: string,
+  id: string,
+  identityKey = ENV.identityKey,
+  keyId = ENV.identityKeyId,
+): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", v2Key(identityKey, keyId), iv);
+  cipher.setAAD(Buffer.from(id));
+  const payload = Buffer.concat([iv, cipher.update(s), cipher.final(), cipher.getAuthTag()]).toString(
+    "base64url",
+  );
+  return `id-v2:${keyId}:${payload}`;
+}
+
+export function openIdentityV2(
+  s: string,
+  id: string,
+  identityKey = ENV.identityKey,
+): string {
+  const parts = s.split(":");
+  if (parts.length !== 3 || parts[0] !== "id-v2") {
+    throw new UnauthorizedException("Invalid or expired identity challenge");
+  }
+  const [, keyId, body] = parts;
+  const b = Buffer.from(body, "base64url");
+  const c = createDecipheriv("aes-256-gcm", v2Key(identityKey, keyId), b.subarray(0, 12));
+  c.setAAD(Buffer.from(id));
+  c.setAuthTag(b.subarray(-16));
+  return Buffer.concat([c.update(b.subarray(12, -16)), c.final()]).toString();
+}
+
+export function sealLegacyIdentityV1(s: string, id: string, legacySecret: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", legacyKey(legacySecret), iv);
   cipher.setAAD(Buffer.from(id));
   return Buffer.concat([iv, cipher.update(s), cipher.final(), cipher.getAuthTag()]).toString(
     "base64url",
   );
 }
-function open(s: string, id: string) {
-  try {
-    const b = Buffer.from(s, "base64url"),
-      c = createDecipheriv("aes-256-gcm", key(), b.subarray(0, 12));
-    c.setAAD(Buffer.from(id));
-    c.setAuthTag(b.subarray(-16));
-    return Buffer.concat([c.update(b.subarray(12, -16)), c.final()]).toString();
-  } catch {
-    throw new UnauthorizedException("Invalid or expired identity challenge");
+
+export function openLegacyIdentityV1(s: string, id: string, legacySecret: string): string {
+  const b = Buffer.from(s, "base64url");
+  const c = createDecipheriv("aes-256-gcm", legacyKey(legacySecret), b.subarray(0, 12));
+  c.setAAD(Buffer.from(id));
+  c.setAuthTag(b.subarray(-16));
+  return Buffer.concat([c.update(b.subarray(12, -16)), c.final()]).toString();
+}
+
+export function seal(s: string, id: string) {
+  return sealIdentityV2(s, id, ENV.identityKey, ENV.identityKeyId);
+}
+
+export function open(s: string, id: string) {
+  if (s.startsWith("id-v2:")) {
+    try {
+      return openIdentityV2(s, id, ENV.identityKey);
+    } catch {
+      throw new UnauthorizedException("Invalid or expired identity challenge");
+    }
   }
+
+  // Dual-read legacy v1 unprefixed base64url (never falls back to JWT_SECRET in production)
+  const candidates = [
+    process.env.LEGACY_IDENTITY_KEY,
+    ENV.legacyJwtSecret,
+    ...(ENV.nodeEnv !== "production" ? [process.env.IDENTITY_KEY, ENV.jwtSecret] : []),
+  ].filter((v): v is string => Boolean(v));
+
+  for (const candidate of candidates) {
+    try {
+      return openLegacyIdentityV1(s, id, candidate);
+    } catch {
+      // try next dual-read candidate
+    }
+  }
+  throw new UnauthorizedException("Invalid or expired identity challenge");
 }
 export function consumeFactor(u: User, code = ""): Partial<User> {
   if (!u.factor) return {};

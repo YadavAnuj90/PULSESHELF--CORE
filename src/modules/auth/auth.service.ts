@@ -14,7 +14,7 @@ import {
   signJwt,
   verifyPassword,
 } from "../../common/utils/crypto.util";
-import { canRoleViewCogs, resolveEffectiveRole, resolveIsSuperAdmin } from "../../common/utils/rbac.util";
+import { canRoleViewCogs, resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { slugify } from "../../common/utils/slug.util";
 import { DatabaseService } from "../../database/database.service";
 import type { Organization, User } from "../../database/database.types";
@@ -36,7 +36,6 @@ export class AuthService {
       name: u.name,
       email: u.email,
       role: u.role,
-      isSuperAdmin: resolveIsSuperAdmin(u),
       activeOrganizationId: u.activeOrganizationId,
       createdAt: u.createdAt,
       lastLoginAt: u.lastLoginAt,
@@ -225,7 +224,6 @@ export class AuthService {
         effectiveRole,
         canViewCogs,
         canExportTally: effectiveRole === "founder" || effectiveRole === "ca",
-        isSuperAdmin: resolveIsSuperAdmin(user),
       },
     };
   }

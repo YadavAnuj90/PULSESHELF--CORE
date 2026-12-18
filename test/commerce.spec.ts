@@ -176,8 +176,8 @@ describe("India commerce", () => {
   });
   it("restricts commerce submissions to review, isolates sandboxes and supports revocation", async () => {
     const platform = async (command: object) => {
-      const state = (await get("platform").expect(200)).body;
-      return (await post("platform").send({ command, revision: state.revision }).expect(201)).body;
+      const state = (await get("enterprise/group").expect(200)).body;
+      return (await post("enterprise/group").send({ command, revision: state.revision }).expect(201)).body;
     };
     const issue = (sandbox: boolean) =>
       platform({

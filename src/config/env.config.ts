@@ -7,20 +7,62 @@ if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
 }
 
 const DEFAULT_DEV_JWT = "pulseshelf-dev-secret-replace-before-production-2026";
+const DEFAULT_DEV_PLATFORM_JWT = "pulseshelf-dev-platform-jwt-secret-replace-2026";
+const DEFAULT_DEV_DEVELOPER_JWT = "pulseshelf-dev-developer-jwt-secret-replace-2026";
+const DEFAULT_DEV_KMS_KEY = "pulseshelf-dev-kms-master-key-replace-before-prod-2026";
+const DEFAULT_DEV_IDENTITY_KEY = "pulseshelf-dev-identity-key-replace-before-prod-2026";
+
+function parseList(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseTrustProxy(raw: string | undefined, nodeEnv: string): boolean | number | string {
+  if (raw === undefined || raw === "") {
+    return nodeEnv === "production" ? 1 : false;
+  }
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+const resolvedNodeEnv = process.env.NODE_ENV ?? "development";
 
 export const ENV = {
   port: Number(process.env.PORT ?? 4000),
-  nodeEnv: process.env.NODE_ENV ?? "development",
+  nodeEnv: resolvedNodeEnv,
   appPublicUrl: process.env.APP_PUBLIC_URL ?? "http://localhost:3000",
   jwtSecret: process.env.JWT_SECRET ?? DEFAULT_DEV_JWT,
+  platformJwtSecret: process.env.PLATFORM_JWT_SECRET ?? DEFAULT_DEV_PLATFORM_JWT,
+  developerJwtSecret: process.env.DEVELOPER_JWT_SECRET ?? DEFAULT_DEV_DEVELOPER_JWT,
+  kmsMasterKey: process.env.KMS_MASTER_KEY ?? DEFAULT_DEV_KMS_KEY,
+  kmsKeyId: process.env.KMS_KEY_ID ?? "kms-2026-01",
+  identityKey: process.env.IDENTITY_KEY ?? DEFAULT_DEV_IDENTITY_KEY,
+  identityKeyId: process.env.IDENTITY_KEY_ID ?? "id-2026-01",
+  legacyJwtSecret: process.env.LEGACY_JWT_SECRET ?? "",
   cookieName: process.env.COOKIE_NAME ?? "ps_session",
+  cookieSecure:
+    process.env.COOKIE_SECURE !== undefined
+      ? process.env.COOKIE_SECURE === "true"
+      : resolvedNodeEnv === "production",
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY, resolvedNodeEnv),
   corsOrigins: (
     process.env.CORS_ORIGINS ?? "http://localhost:3000,http://127.0.0.1:3000"
   )
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
+  platformCorsOrigins: parseList(
+    process.env.PLATFORM_CORS_ORIGINS ??
+      "http://admin.localhost:3000,http://localhost:3000",
+  ),
+  platformAllowedCidrs: parseList(process.env.PLATFORM_ALLOWED_CIDRS),
   tokenTtlSeconds: 60 * 60 * 24 * 7,
+  platformSessionIdleMs: 30 * 60 * 1000,
+  platformSessionMaxMs: 8 * 60 * 60 * 1000,
 
   // Module 1: Database, Immutable Storage & Queue drivers
   dataFile: process.env.DATA_FILE
@@ -52,9 +94,23 @@ export const ENV = {
   whatsappTemplateName: process.env.WHATSAPP_TEMPLATE_NAME ?? "",
 };
 
+export function getPlatformSessionCookieName(secure = ENV.cookieSecure): string {
+  return secure ? "__Host-ps_admin_session" : "ps_admin_session";
+}
+
+export function getPlatformCsrfCookieName(secure = ENV.cookieSecure): string {
+  return secure ? "__Host-ps_admin_csrf" : "ps_admin_csrf";
+}
+
 export interface BootConfigInput {
   nodeEnv: string;
   jwtSecret: string;
+  platformJwtSecret?: string;
+  developerJwtSecret?: string;
+  kmsMasterKey?: string;
+  identityKey?: string;
+  legacyJwtSecret?: string;
+  redisUrl?: string;
   corsOrigins: string[];
   dbDriver: string;
   mongodbUri: string;
@@ -69,12 +125,26 @@ export interface BootConfigInput {
 
 const WEAK_JWT_VALUES = new Set([
   DEFAULT_DEV_JWT,
+  DEFAULT_DEV_PLATFORM_JWT,
+  DEFAULT_DEV_DEVELOPER_JWT,
+  DEFAULT_DEV_KMS_KEY,
+  DEFAULT_DEV_IDENTITY_KEY,
   "secret",
   "changeme",
   "password",
   "dev-secret",
   "pulseshelf-secret",
 ]);
+
+function assertStrongKey(label: string, val: string | undefined) {
+  const s = (val ?? "").trim();
+  if (!s || WEAK_JWT_VALUES.has(s) || s.length < 32) {
+    throw new Error(
+      `FATAL: ${label} must be set to a strong random value (>= 32 chars) when NODE_ENV=production.`,
+    );
+  }
+  return s;
+}
 
 export function validateProductionBootConfig(
   cfg: BootConfigInput = {
@@ -88,10 +158,32 @@ export function validateProductionBootConfig(
     return { ok: true, warnings };
   }
 
-  const secret = (cfg.jwtSecret ?? "").trim();
-  if (!secret || WEAK_JWT_VALUES.has(secret) || secret.length < 32) {
+  const keys: Array<[string, string]> = [
+    ["JWT_SECRET", assertStrongKey("JWT_SECRET", cfg.jwtSecret)],
+    ["PLATFORM_JWT_SECRET", assertStrongKey("PLATFORM_JWT_SECRET", cfg.platformJwtSecret)],
+    ["DEVELOPER_JWT_SECRET", assertStrongKey("DEVELOPER_JWT_SECRET", cfg.developerJwtSecret)],
+    ["KMS_MASTER_KEY", assertStrongKey("KMS_MASTER_KEY", cfg.kmsMasterKey)],
+    ["IDENTITY_KEY", assertStrongKey("IDENTITY_KEY", cfg.identityKey)],
+  ];
+  const seenKeys = new Set<string>();
+  for (const [label, keyVal] of keys) {
+    if (seenKeys.has(keyVal)) {
+      throw new Error(
+        `FATAL: Secret separation violated in production: ${label} must not equal any other signing or encryption key.`,
+      );
+    }
+    seenKeys.add(keyVal);
+  }
+
+  if (!cfg.redisUrl || !cfg.redisUrl.trim()) {
     throw new Error(
-      "FATAL: JWT_SECRET must be set to a strong random value (>= 32 chars) when NODE_ENV=production."
+      "FATAL: REDIS_URL must be configured when NODE_ENV=production (required for platform lockout and rate limiting).",
+    );
+  }
+
+  if (cfg.legacyJwtSecret && cfg.legacyJwtSecret.trim()) {
+    warnings.push(
+      "LEGACY_JWT_SECRET is still set for dual-read decryption; remove it after confirming secret-separation migration.",
     );
   }
 

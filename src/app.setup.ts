@@ -12,14 +12,17 @@ export function configureApp(
   app: INestApplication,
   opts?: {
     authRateLimitMax?: number;
+    platformAuthRateLimitMax?: number;
     scannerRateLimitMax?: number;
     leadsRateLimitMax?: number;
     globalRateLimitMax?: number;
   },
 ) {
   app.setGlobalPrefix("api");
-  if (ENV.nodeEnv === "production") {
-    app.getHttpAdapter().getInstance().set("trust proxy", 1);
+  if (ENV.trustProxy !== false) {
+    app.getHttpAdapter().getInstance().set("trust proxy", ENV.trustProxy);
+  } else {
+    app.getHttpAdapter().getInstance().set("trust proxy", false);
   }
   app.use(
     helmet({
@@ -54,12 +57,64 @@ export function configureApp(
     }),
   );
 
-  app.enableCors({
-    origin: ENV.corsOrigins,
-    credentials: true,
-    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+  // Scoped CORS separation:
+  // - /api/platform* allows ONLY ENV.platformCorsOrigins (admin origins) and rejects customer origins.
+  // - Other routes allow ENV.corsOrigins cleanly.
+  app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    const reqPath = (req.originalUrl || req.url || "").split("?")[0];
+    const isPlatformRoute = reqPath.startsWith("/api/platform");
+
+    res.setHeader("Vary", "Origin");
+    if (isPlatformRoute) {
+      if (origin) {
+        if (!ENV.platformCorsOrigins.includes(origin)) {
+          return res.status(403).json({
+            ok: false,
+            error: "CORS origin not permitted for platform portal.",
+          });
+        }
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
+        res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+        res.setHeader(
+          "Access-Control-Allow-Headers",
+          "Content-Type, X-CSRF-Token, X-Platform-Reauth",
+        );
+      }
+      if (req.method === "OPTIONS") {
+        return res.status(204).end();
+      }
+      return next();
+    }
+
+    if (origin && ENV.corsOrigins.includes(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-CSRF-Token",
+      );
+    }
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+    return next();
   });
+
+  app.use(
+    "/api/platform/auth",
+    rateLimit({
+      windowMs: 60 * 1000,
+      max:
+        opts?.platformAuthRateLimitMax ??
+        Number(process.env.RATE_LIMIT_PLATFORM_AUTH_MAX ?? 20),
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { ok: false, error: "Too many platform authentication requests. Please wait." },
+    }),
+  );
 
   app.use(
     "/api/auth",
