@@ -37,6 +37,7 @@ export class SkusController {
   constructor(private readonly skusService: SkusService) {}
 
   @Get()
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List SKU Master catalog and unmapped platform SKU quarantine (COGS masked for ops/agency_buyer)" })
   @ApiQuery({ name: "search", required: false })
   @ApiQuery({ name: "supplyModel", required: false, enum: ["OUTRIGHT", "SOR"] })

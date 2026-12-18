@@ -9,7 +9,9 @@ import type { Request, Response } from "express";
 import { ENV } from "../../config/env.config";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { verifyJwt, sha256Hex } from "../../common/utils/crypto.util";
+import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard, extractToken } from "../../common/guards/jwt-auth.guard";
+import { RolesGuard } from "../../common/guards/roles.guard";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe";
 import type { User } from "../../database/database.types";
 import { AuthService } from "./auth.service";
@@ -124,7 +126,8 @@ export class AuthController {
   }
 
   @Get("me")
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "Fetch active user, resolved workspace, live DB role, and permissions[]" })
   @ApiOkResponse({ description: "Authenticated user & active organization profile." })

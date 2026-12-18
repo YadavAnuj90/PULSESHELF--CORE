@@ -18,7 +18,9 @@ import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
 import { ENV } from "../../config/env.config";
 import { verifyPassword, sha256Hex } from "../../common/utils/crypto.util";
+import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
+import { RolesGuard } from "../../common/guards/roles.guard";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import type { User } from "../../database/database.types";
 import { DatabaseService } from "../../database/database.service";
@@ -97,7 +99,8 @@ export class IdentityController {
     private audit: AuditService,
   ) {}
   @Get("security")
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "Get TOTP 2FA status, remaining recovery codes, last login, and tokenVersion" })
   @ApiOkResponse({ description: "Account security posture." })
@@ -110,7 +113,8 @@ export class IdentityController {
     };
   }
   @Post("security")
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "Start/enable/disable TOTP 2FA or revoke all sessions (password required)" })
   @ApiZodBody(SecurityCommandSchema)

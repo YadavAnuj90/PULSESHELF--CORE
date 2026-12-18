@@ -48,6 +48,7 @@ export class AiIntelligenceController {
   // --- 13.1 AI Finance Copilot ---
 
   @Get("copilot/prompts")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary: "List recommended executive finance questions grounded in workspace records",
   })
@@ -58,6 +59,7 @@ export class AiIntelligenceController {
 
   @Post("copilot/ask")
   @HttpCode(HttpStatus.OK)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary:
       "Ask the AI Finance Copilot (every answer cites underlying financial records, formulas, and respects COGS RBAC)",
@@ -83,6 +85,7 @@ export class AiIntelligenceController {
   }
 
   @Get("predictive/overview")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary:
       "Run all 9 predictive FinOps models (leakage, recovery probability & amount, cash-flow, payment delay, stockout, expiry loss, margin alerts, MAD anomalies)",
@@ -145,6 +148,7 @@ export class AiIntelligenceController {
   // --- 13.4 Intelligent Automation, Reporting & Accuracy Evaluation ---
 
   @Get("automation/recommendations")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary: "Get prioritized explainable recovery & ops recommendations plus human-approval queue",
   })
@@ -220,6 +224,7 @@ export class AiIntelligenceController {
   }
 
   @Get("reports/executive")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary:
       "Generate personalized natural-language executive report tailored to active role (Founder / CA / Ops)",

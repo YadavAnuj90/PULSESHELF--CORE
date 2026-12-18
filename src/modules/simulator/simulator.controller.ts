@@ -49,6 +49,7 @@ export class SimulatorController {
   constructor(private readonly simulatorService: SimulatorService) {}
 
   @Get("open-pos")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List open purchase orders eligible for FEFO fill-rate simulation" })
   @ApiOkResponse({ description: "Open POs list." })
   getOpenPos(@CurrentUser() user: User) {
@@ -56,6 +57,7 @@ export class SimulatorController {
   }
 
   @Post("allocate")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Run PO fill-rate & 60–75% shelf-life gate allocation simulation" })
   @ApiZodBody(SimulateAllocationSchema)
   @ApiOkResponse({ description: "Prioritized PO allocation plan and avoided penalty." })
@@ -69,6 +71,7 @@ export class SimulatorController {
   }
 
   @Get("batches")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List warehouse FEFO batch lots with expiry status and available units" })
   @ApiOkResponse({ description: "Warehouse batch registry." })
   getBatches(@CurrentUser() user: User) {
@@ -114,6 +117,7 @@ export class SimulatorController {
   }
 
   @Get("po/:poId/asn-pdf")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Generate & download pre-dispatch ASN manifest PDF with FEFO batch & Dock QC details" })
   @ApiParam({ name: "poId", description: "PO Record ID" })
   @ApiProduces("application/pdf")
@@ -133,6 +137,7 @@ export class SimulatorController {
   }
 
   @Get("dark-stores")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Get dark-store stock health, DOH risk classification, and ad-waste alerts" })
   @ApiQuery({ name: "targetDays", required: false, type: Number, example: 14, description: "Target days of cover (3..60)" })
   @ApiOkResponse({ description: "Dark-store cluster stock & DRR classification." })
@@ -148,6 +153,7 @@ export class SimulatorController {
   }
 
   @Get("replenishment")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Get 14-day DRR replenishment recommendations per SKU and hub" })
   @ApiQuery({ name: "targetDays", required: false, type: Number, example: 14 })
   @ApiOkResponse({ description: "Replenishment plan." })
@@ -163,6 +169,7 @@ export class SimulatorController {
   }
 
   @Get("picklist-csv")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Download warehouse dispatch pick-list CSV for target days of cover" })
   @ApiQuery({ name: "targetDays", required: false, type: Number, example: 14 })
   @ApiProduces("text/csv")
@@ -198,6 +205,7 @@ export class SimulatorController {
   }
 
   @Get("dock-qc")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Inspect pre-dispatch Dock QC pass/hold audit (EAN-13, FSSAI, MRP)" })
   @ApiOkResponse({ description: "Dock QC audit summary." })
   getDockQc(@CurrentUser() user: User) {
@@ -218,6 +226,7 @@ export class SimulatorController {
   }
 
   @Get("pincode-monitors")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List configured pin-code dark-store availability monitors" })
   @ApiOkResponse({ description: "Pin-code monitors list." })
   getPinCodeMonitors(@CurrentUser() user: User) {

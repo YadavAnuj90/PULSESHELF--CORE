@@ -2,7 +2,7 @@ import { Schema, model, models } from "mongoose";
 
 export const UserMongoSchema = new Schema(
   {
-    revoked:[Schema.Types.Mixed],ssoNonce:String,oauthChallenge: String, tokenVersion:Number, factor:String, pendingFactor:String, factorStep:Number, factorUntil:Number, recovery:[String],
+    revoked:[Schema.Types.Mixed],ssoNonce:String,oauthChallenge: String, tokenVersion:Number, isSuperAdmin: Boolean, factor:String, pendingFactor:String, factorStep:Number, factorUntil:Number, recovery:[String],
     id: { type: String, required: true, unique: true },
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
@@ -27,7 +27,7 @@ export const OrganizationMongoSchema = new Schema(
     channels: { type: [String], default: ["Blinkit", "Zepto"] },
     plan: { type: String, default: "pilot" },
     auditRevision:Number,
-    financeRevision: Number,accessRules:[Schema.Types.Mixed], supportDays:Number, recurring:Schema.Types.Mixed, paidUntil:String, processedWebhookEventIds:[String], lastWebhookEventCreatedAt:Number,
+    pinSchedule: Schema.Types.Mixed, pinNext:String, financeRevision: Number,accessRules:[Schema.Types.Mixed], supportDays:Number, recurring:Schema.Types.Mixed, paidUntil:String, suspended: Boolean, processedWebhookEventIds:[String], lastWebhookEventCreatedAt:Number,
     lockedTaxPeriods: [Schema.Types.Mixed],
     workspaceMode: { type: String, enum: ["LIVE", "SANDBOX"], default: "LIVE" },
     gstin: { type: String },
@@ -352,7 +352,8 @@ export const TeamInviteMongoSchema = new Schema(
     organizationName: { type: String, required: true },
     email: { type: String, required: true },
     role: { type: String, required: true },
-    token: { type: String, required: true, unique: true },
+    token: { type: String },
+    tokenHash: { type: String },
     invitedByUserId: { type: String, required: true },
     status: { type: String, required: true },
     expiresAt: { type: String, required: true },
@@ -361,6 +362,7 @@ export const TeamInviteMongoSchema = new Schema(
   { versionKey: false },
 );
 TeamInviteMongoSchema.index({ organizationId: 1, status: 1 });
+TeamInviteMongoSchema.index({ tokenHash: 1 }, { unique: true, sparse: true });
 
 export const BriefLogMongoSchema = new Schema(
   {
@@ -567,6 +569,7 @@ AuditLogMongoSchema.index({ organizationId: 1, createdAt: -1 });
 AuditLogMongoSchema.index({ organizationId: 1, action: 1, createdAt: -1 });
 
 export const UserModel = models.User || model("User", UserMongoSchema);
+OrganizationMongoSchema.index({pinNext:1},{sparse:true});
 export const OrganizationModel =
   models.Organization || model("Organization", OrganizationMongoSchema);
 export const ResetTokenModel = models.ResetToken || model("ResetToken", ResetTokenMongoSchema);
@@ -822,6 +825,7 @@ const supplyEventSchema = new Schema(
   { versionKey: false },
 );
 supplyEventSchema.index({ organizationId: 1, sequence: 1 }, { unique: true });
+export const OperationsEventModel = models.OperationsEvent || model("OperationsEvent", supplyEventSchema.clone());
 export const SupplyEventModel =
   models.SupplyEvent || model("SupplyEvent", supplyEventSchema);
 

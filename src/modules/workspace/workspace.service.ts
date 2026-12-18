@@ -1,3 +1,4 @@
+import {commissionReview} from "../rate-cards/commission";
 import {confirmed} from "../profitability/market";
 import { TaxService } from "../tax/tax.service";
 import {
@@ -584,25 +585,11 @@ export class WorkspaceService {
 
           if (canViewFinanceMetrics) {
             // Commission drift overcharge vs signed Rate Cards
-            let overchargeSum = 0;
-            for (const p of payouts) {
-              if (p.grossSalesInr <= 0) continue;
-              const platCards = cards.filter((c) => c.platform === p.platform);
-              const card =
-                platCards.find(
-                  (c) => c.categoryOrSku.toUpperCase() === p.internalSku.toUpperCase(),
-                ) ??
-                platCards.find((c) => c.categoryOrSku === "DEFAULT") ??
-                platCards[0];
-              if (!card) continue;
-              const actualPct = (p.commissionInr / p.grossSalesInr) * 100;
-              const expectedComm = Math.round(p.grossSalesInr * (card.commissionPct / 100));
-              const diff = p.commissionInr - expectedComm;
-              if (actualPct - card.commissionPct > 0.5 && diff > 50) {
-                overchargeSum += diff;
-              }
-            }
-            commissionOverchargeInr = overchargeSum;
+            commissionOverchargeInr = sumInr(payouts, p => {
+              if (p.grossSalesInr <= 0) return 0;
+              const review = commissionReview(p, cards);
+              return review.driftStatus === "COMMISSION_CREEP" ? review.overchargeInr : 0;
+            });
 
             const { summary } = await this.tax.computeStatutorySummaryForOrg(org.id);
             unclaimedTaxCashInr = summary.totalUnclaimedStatutoryCashInr;
@@ -897,7 +884,7 @@ export class WorkspaceService {
       darkStoreStocks,
       statutoryFilings,
       erpConnections,
-      investigations,financeEvents,marginEvents,supplyEvents,marketEvents,actionEvents,financialChecks,tickets,commerceEvents,benchmarkEvents,platformEvents,revenueEvents,successEvents,erpSyncLogs,
+      investigations,financeEvents,marginEvents,supplyEvents,operationsEvents,marketEvents,actionEvents,financialChecks,tickets,commerceEvents,benchmarkEvents,platformEvents,revenueEvents,successEvents,erpSyncLogs,
       promoEvents,
       reconciliations,
       teamInvites,
@@ -921,7 +908,7 @@ export class WorkspaceService {
       this.db.findMany("darkStoreStocks", { organizationId: orgId }),
       this.db.findMany("statutoryFilings", { organizationId: orgId }),
       this.db.findMany("erpConnections", { organizationId: orgId }),
-      this.db.findMany("investigations",{organizationId:orgId}),this.db.findMany("financeEvents",{organizationId:orgId}),this.db.findMany("marginEvents",{organizationId:orgId}),this.db.findMany("supplyEvents",{organizationId:orgId}),this.db.findMany("marketEvents",{organizationId:orgId}),this.db.findMany("actionEvents",{organizationId:orgId}),this.db.findMany("financialChecks",{organizationId:orgId}),this.db.findMany("tickets",{organizationId:orgId}),this.db.findMany("commerceEvents",{organizationId:orgId}),this.db.findMany("benchmarkEvents",{organizationId:orgId}),this.db.findMany("platformEvents",{organizationId:orgId},{omit:["vault"]}),this.db.findMany("revenueEvents",{organizationId:orgId}),this.db.findMany("successEvents",{organizationId:orgId}),this.db.findMany("erpSyncLogs", { organizationId: orgId }),
+      this.db.findMany("investigations",{organizationId:orgId}),this.db.findMany("financeEvents",{organizationId:orgId}),this.db.findMany("marginEvents",{organizationId:orgId}),this.db.findMany("supplyEvents",{organizationId:orgId}),this.db.findMany("operationsEvents",{organizationId:orgId}),this.db.findMany("marketEvents",{organizationId:orgId}),this.db.findMany("actionEvents",{organizationId:orgId}),this.db.findMany("financialChecks",{organizationId:orgId}),this.db.findMany("tickets",{organizationId:orgId}),this.db.findMany("commerceEvents",{organizationId:orgId}),this.db.findMany("benchmarkEvents",{organizationId:orgId}),this.db.findMany("platformEvents",{organizationId:orgId},{omit:["vault"]}),this.db.findMany("revenueEvents",{organizationId:orgId}),this.db.findMany("successEvents",{organizationId:orgId}),this.db.findMany("erpSyncLogs", { organizationId: orgId }),
       this.db.findMany("promoEvents", { organizationId: orgId }),
       this.db.findMany("reconciliations", { organizationId: orgId }),
       this.db.findMany("teamInvites", { organizationId: orgId }),
@@ -969,7 +956,7 @@ export class WorkspaceService {
           darkStoreStocks,
           statutoryFilings,
           erpConnections: erpConnections.map(({ encryptedConfig: _omit, ...c }) => c),
-          investigations,financeEvents,marginEvents,supplyEvents,marketEvents,actionEvents,financialChecks,tickets,commerceEvents,benchmarkEvents,platformEvents:platformEvents.map(({vault,...e})=>e),revenueEvents,successEvents,erpSyncLogs,
+          investigations,financeEvents,marginEvents,supplyEvents,operationsEvents,marketEvents,actionEvents,financialChecks,tickets,commerceEvents,benchmarkEvents,platformEvents:platformEvents.map(({vault,...e})=>e),revenueEvents,successEvents,erpSyncLogs,
           promoEvents,
           reconciliations,
           teamInvites,
@@ -1034,7 +1021,7 @@ export class WorkspaceService {
         "darkStoreStocks",
         "statutoryFilings",
         "erpConnections",
-        "investigations","financeEvents","marginEvents","supplyEvents","marketEvents","actionEvents","financialChecks","tickets","commerceEvents","benchmarkEvents","platformEvents","revenueEvents","successEvents","aiDecisions","erpSyncLogs",
+        "investigations","financeEvents","marginEvents","supplyEvents","operationsEvents","marketEvents","actionEvents","financialChecks","tickets","commerceEvents","benchmarkEvents","platformEvents","revenueEvents","successEvents","aiDecisions","erpSyncLogs",
         "promoEvents",
         "reconciliations",
         "teamInvites",

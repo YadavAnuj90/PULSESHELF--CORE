@@ -39,6 +39,7 @@ export class ProfitabilityController {
   constructor(private readonly profitabilityService: ProfitabilityService) {}
 
   @Get()
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Compute True SKU P&L waterfall (COGS and Net Contribution stripped for ops/agency_buyer)" })
   @ApiOkResponse({ description: "SKU contribution waterfall and blended ACOS." })
   getPnl(@CurrentUser() user: User) {
@@ -47,6 +48,7 @@ export class ProfitabilityController {
 
   @Post("what-if")
   @HttpCode(HttpStatus.OK)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Simulate price, GST slab, commission, ACOS, and leakage impact on unit contribution" })
   @ApiZodBody(WhatIfSimulateSchema)
   @ApiOkResponse({ description: "Projected unit economics and breakeven ACOS." })
@@ -59,6 +61,7 @@ export class ProfitabilityController {
   }
 
   @Get("promos")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List marketplace festival promo co-op events and ROI attribution" })
   @ApiOkResponse({ description: "Promo events list." })
   listPromos(@CurrentUser() user: User) {
@@ -88,6 +91,7 @@ export class ProfitabilityController {
   }
 
   @Get("ad-guardrails")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List dark-store DOH and ACOS ad-pause guardrails" })
   @ApiOkResponse({ description: "Configured ad guardrails." })
   getAdGuardrails(@CurrentUser() user: User) {
@@ -132,6 +136,7 @@ export class ProfitabilityController {
   }
 
   @Get("ad-guardrails/pause-sheet.csv")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Download campaign ad-pause sheet CSV" })
   @ApiProduces("text/csv")
   @ApiOkResponse({ description: "CSV export stream." })

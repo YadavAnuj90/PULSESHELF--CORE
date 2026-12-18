@@ -39,9 +39,10 @@ export class TeamController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca")
   @ApiAuthSecurity()
-  @ApiOperation({ summary: "List active team members and pending invitations for the current workspace" })
-  @ApiOkResponse({ description: "Members and pending invites list." })
+  @ApiOperation({ summary: "List active team members and pending invitations for the current workspace (Founder / CA only)" })
+  @ApiOkResponse({ description: "Members and pending invites list (tokens redacted)." })
   list(@CurrentUser() user: User) {
     return this.teamService.listTeam(user);
   }

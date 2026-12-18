@@ -11,6 +11,7 @@ import {
 import { ApiBody, ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { ApiAuthSecurity, ApiValidationError, ApiZodBody } from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
+import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe";
@@ -64,6 +65,7 @@ export class WebhooksController {
 
   @Get("inbound-status")
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "Get @ingest email auto-forwarder address and recent webhook batches" })
   @ApiOkResponse({ description: "Inbound email address and recent deliveries." })

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
@@ -7,6 +8,7 @@ import { ENV } from "../../config/env.config";
 import {
   hashPassword,
   randomToken,
+  sha256Hex,
   signJwt,
 } from "../../common/utils/crypto.util";
 import { DatabaseService } from "../../database/database.service";
@@ -75,11 +77,13 @@ export class TeamService {
             })
             .filter((x): x is OrgMember => Boolean(x));
 
-    const invites = await this.db.findMany(
-      "teamInvites",
-      { organizationId: org.id, status: "PENDING" },
-      { sort: { createdAt: -1 } }
-    );
+    const invites = (
+      await this.db.findMany(
+        "teamInvites",
+        { organizationId: org.id, status: "PENDING" },
+        { sort: { createdAt: -1 } }
+      )
+    ).map(({ token: _omitToken, tokenHash: _omitHash, ...safe }) => safe);
 
     return { ok: true, members, invites };
   }
@@ -90,14 +94,14 @@ export class TeamService {
     });
     if (!org) throw new NotFoundException("Workspace not found.");
 
-    const token = randomToken(16);
+    const rawToken = randomToken(24);
     const invite: TeamInvite = {
       id: `inv_${randomToken(6)}`,
       organizationId: org.id,
       organizationName: org.name,
       email: dto.email,
       role: dto.role,
-      token,
+      tokenHash: sha256Hex(rawToken),
       invitedByUserId: user.id,
       status: "PENDING",
       expiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
@@ -106,7 +110,7 @@ export class TeamService {
 
     await this.db.insertOne("teamInvites", invite, { prepend: true });
 
-    const inviteUrl = `${ENV.appPublicUrl}/invite/${invite.token}`;
+    const inviteUrl = `${ENV.appPublicUrl}/invite/${rawToken}`;
     const emailDelivery = await this.email.sendTransactional({
       to: dto.email,
       subject: `You're invited to ${org.name} on PulseShelf (${dto.role.toUpperCase()})`,
@@ -122,17 +126,25 @@ export class TeamService {
       details: { email: dto.email, role: dto.role, emailDriver: emailDelivery.driver },
     });
 
+    const { tokenHash: _omitHash, ...publicInvite } = invite;
     return {
       ok: true,
-      invite,
-      invitePath: `/invite/${invite.token}`,
+      invite: { ...publicInvite, token: rawToken },
+      invitePath: `/invite/${rawToken}`,
       emailDelivery,
     };
   }
 
   async getInviteByToken(token: string) {
-    const inv = await this.db.findOne("teamInvites", { token });
-    if (!inv || inv.status !== "PENDING") {
+    const hash = sha256Hex(token);
+    const inv =
+      (await this.db.findOne("teamInvites", { tokenHash: hash })) ??
+      (await this.db.findOne("teamInvites", { token }));
+    if (
+      !inv ||
+      inv.status !== "PENDING" ||
+      new Date(inv.expiresAt).getTime() < Date.now()
+    ) {
       throw new NotFoundException("Invite link is invalid or already used.");
     }
     return {
@@ -148,13 +160,28 @@ export class TeamService {
   }
 
   async acceptInvite(dto: AcceptInviteDto, currentUser?: User) {
+    const hash = sha256Hex(dto.token);
     const result = await this.db.runTransaction(async () => {
-      const inv = await this.db.findOne("teamInvites", {
-        token: dto.token,
-        status: "PENDING",
-      });
+      const inv =
+        (await this.db.findOne("teamInvites", {
+          tokenHash: hash,
+          status: "PENDING",
+        })) ??
+        (await this.db.findOne("teamInvites", {
+          token: dto.token,
+          status: "PENDING",
+        }));
       if (!inv || new Date(inv.expiresAt).getTime() < Date.now()) {
         throw new BadRequestException("Invite token is invalid or expired.");
+      }
+
+      if (
+        currentUser &&
+        currentUser.email.trim().toLowerCase() !== inv.email.trim().toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          "This invite was issued for a different email address."
+        );
       }
 
       const org = await this.db.findOne("organizations", {

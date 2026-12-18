@@ -54,6 +54,7 @@ export class WorkspaceController {
   }
 
   @Get("overview")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Workspace KPI overview, channel breakdown, onboarding progress, and SLA alerts" })
   @ApiQuery({ name: "from", required: false, description: "Filter start date (YYYY-MM-DD)" })
   @ApiQuery({ name: "to", required: false, description: "Filter end date (YYYY-MM-DD)" })
@@ -68,6 +69,7 @@ export class WorkspaceController {
   }
 
   @Get("portfolio")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "1-to-20 Multi-Brand Portfolio HQ rollup across all member organizations" })
   @ApiQuery({ name: "from", required: false, description: "Filter start date (YYYY-MM-DD)" })
   @ApiQuery({ name: "to", required: false, description: "Filter end date (YYYY-MM-DD)" })
@@ -81,6 +83,7 @@ export class WorkspaceController {
   }
 
   @Get("portfolio/:orgId/executive-pdf")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Download white-label client executive leakage PDF report" })
   @ApiParam({ name: "orgId", description: "Target client organization ID" })
   @ApiQuery({ name: "agencyName", required: false, description: "Optional agency branding header" })
@@ -115,6 +118,7 @@ export class WorkspaceController {
   }
 
   @Post("organizations")
+  @Roles("founder", "ca")
   @ApiOperation({ summary: "Create an additional client brand workspace (up to plan limit) and switch to it" })
   @ApiZodBody(CreateOrganizationSchema)
   @ApiOkResponse({ description: "Brand workspace created and active session cookie updated." })
@@ -131,6 +135,7 @@ export class WorkspaceController {
 
   @Post("switch")
   @HttpCode(HttpStatus.OK)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "Switch active organization context and issue refreshed session cookie" })
   @ApiZodBody(SwitchWorkspaceSchema)
   @ApiOkResponse({ description: "Switched active organization." })

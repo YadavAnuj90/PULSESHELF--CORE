@@ -31,6 +31,7 @@ export class IngestionController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops", "agency")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "List ingested batches, row counts, and SHA-256 hashes for active workspace" })
   @ApiOkResponse({ description: "Import batch list." })
@@ -160,6 +161,7 @@ export class IngestionController {
 
   @Get(":batchId/download-url")
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("founder", "ca", "ops")
   @ApiAuthSecurity()
   @ApiOperation({ summary: "Generate short-lived presigned/signed download URL for vaulted raw file" })
   @ApiParam({ name: "batchId", description: "Import batch ID" })

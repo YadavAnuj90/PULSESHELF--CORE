@@ -140,6 +140,7 @@ export class EnterpriseController {
     return this.checks.review(u, p.data.id, p.data.fingerprint, p.data.reference);
   }
   @Get("account")
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
     summary: "Fetch active owner status, department access rule, plan limits, and paidUntil",
   })

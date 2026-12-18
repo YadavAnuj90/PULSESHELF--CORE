@@ -37,6 +37,7 @@ async function eligible(db: DatabaseService, orgId: string, e: PlatformEvent, sa
   const u = await db.findOne("users", { id: e.actor });
   if (
     !org ||
+    org.suspended ||
     !u ||
     org.ownerUserId !== e.actor ||
     !permitted(org, u) ||

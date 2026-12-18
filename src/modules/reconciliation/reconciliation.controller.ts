@@ -56,6 +56,7 @@ export class ReconciliationController {
   constructor(private readonly reconciliationService: ReconciliationService) {}
 
   @Get()
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List 3-way PO/GRN/Payout discrepancies, aging buckets, and SOR shrinkage items" })
   @ApiQuery({ name: "model", required: false, enum: ["OUTRIGHT", "SOR"] })
   @ApiQuery({ name: "platform", required: false, enum: ["Blinkit", "Zepto", "Instamart", "Minutes", "BigBasket"] })
@@ -111,6 +112,7 @@ export class ReconciliationController {
   }
 
   @Get("bank-utrs")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "List bank NEFT/RTGS statement credits and matched claim UTRs" })
   @ApiOkResponse({ description: "Bank UTR ledger and unmatched credits." })
   bankUtrReconciliation(@CurrentUser() user: User) {
@@ -142,6 +144,7 @@ export class ReconciliationController {
   }
 
   @Get("cn-lifecycle")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Track Credit Note lifecycle from Debit Note raised through GSTR-2B tie-out" })
   @ApiOkResponse({ description: "Credit Note pipeline breakdown." })
   cnLifecycle(@CurrentUser() user: User) {
@@ -193,6 +196,7 @@ export class ReconciliationController {
   }
 
   @Get(":id/evidence")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Download dispute evidence summary CSV for a claim" })
   @ApiParam({ name: "id", description: "Reconciliation / claim ID" })
   @ApiProduces("text/csv")
@@ -205,6 +209,7 @@ export class ReconciliationController {
   }
 
   @Get(":id/evidence-pdf")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Download formatted Dispute Evidence PDF dossier" })
   @ApiParam({ name: "id", description: "Reconciliation / claim ID" })
   @ApiProduces("application/pdf")
@@ -221,6 +226,7 @@ export class ReconciliationController {
   }
 
   @Get(":id/evidence-zip")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Download SHA-256 Proof Pack ZIP (PDF dossier, source files, POD scans, QC photos)" })
   @ApiParam({ name: "id", description: "Reconciliation / claim ID" })
   @ApiProduces("application/zip")
@@ -237,6 +243,7 @@ export class ReconciliationController {
   }
 
   @Get(":id/claim-eml")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Download ready-to-send RFC-822 .EML claim draft with attachments for KAM desk" })
   @ApiParam({ name: "id", description: "Reconciliation / claim ID" })
   @ApiProduces("message/rfc822")
@@ -357,6 +364,7 @@ export class ReconciliationController {
   }
 
   @Get(":id/allocations")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Inspect immutable integer-paisa allocation ledger entries for a claim" })
   @ApiParam({ name: "id", description: "Reconciliation / claim ID" })
   @ApiOkResponse({ description: "Append-only allocation ledger entries and running balance." })

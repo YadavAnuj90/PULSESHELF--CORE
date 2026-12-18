@@ -26,6 +26,7 @@ export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
 
   @Get("brief-preview")
+  @Roles("founder", "ca", "ops")
   @ApiOperation({ summary: "Preview Monday executive brief text and delivery log" })
   @ApiOkResponse({ description: "Executive brief preview." })
   preview(@CurrentUser() user: User) {

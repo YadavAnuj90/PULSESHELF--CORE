@@ -99,7 +99,9 @@ export type AuditAction =
   | "AI_RECOMMENDATION_REJECTED"
   | "AI_RECOMMENDATION_EXECUTED"
   | "AI_AGREEMENT_ANALYZED"
-  | "AI_ACCURACY_EVALUATED";
+  | "AI_ACCURACY_EVALUATED"
+  | "SUPERADMIN_WORKSPACE_UPDATED"
+  | "SUPERADMIN_SESSIONS_REVOKED";
 
 export interface RateCard {
   id: string;
@@ -157,11 +159,14 @@ export interface TallyLedgerConfig {
 }
 
 export interface Organization {
+  pinSchedule?:{owner:string;minutes:number;email:boolean;next:string};
+  pinNext?:string;
   financeRevision?:number;
   accessRules?: Array<{userId:string;department:string;profile:string;read:string[];write:string[];approve:boolean}>
   supportDays?: number
   recurring?: import("../modules/billing/renewals").Recurring;
   paidUntil?: string
+  suspended?: boolean
 
   id: string;
   name: string;
@@ -214,6 +219,7 @@ export interface User {
   passwordHash: string;
   activeOrganizationId: string;
   tokenVersion?: number;
+  isSuperAdmin?: boolean;
   createdAt: string;
   lastLoginAt?: string;
 }
@@ -589,7 +595,8 @@ export interface TeamInvite {
   organizationName: string;
   email: string;
   role: "founder" | "ca" | "ops" | "agency_buyer";
-  token: string;
+  token?: string;
+  tokenHash: string;
   invitedByUserId: string;
   status: "PENDING" | "ACCEPTED" | "REVOKED";
   expiresAt: string;
@@ -897,6 +904,7 @@ export interface DatabaseSchema {
   tickets: import("../modules/auth/enterprise.controller").Ticket[];
   actionEvents: import("../modules/reconciliation/action-centre").ActionEvent[];
   marketEvents: import("../modules/profitability/market").MarketEvent[];
+  operationsEvents: import("../modules/simulator/operations").OperationsEvent[];
   supplyEvents: import("../modules/simulator/supply").SupplyEvent[];
   marginEvents: import("../modules/profitability/margins").MarginEvent[];
   financeEvents: import("../modules/tax/finance").BookEvent[];

@@ -34,6 +34,7 @@ export class RateCardsController {
   constructor(private readonly rateCardsService: RateCardsService) {}
 
   @Get()
+  @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({ summary: "List effective-dated commercial rate-card slabs across platforms" })
   @ApiOkResponse({ description: "Rate cards list." })
   list(@CurrentUser() user: User) {
