@@ -15,7 +15,7 @@ import type {
   User,
 } from "../../database/database.types";
 import { sha256Hex, verifyJwt } from "../utils/crypto.util";
-import { canRoleViewCogs, resolveEffectiveRole } from "../utils/rbac.util";
+import { canRoleViewCogs, resolveEffectiveRole, resolveIsSuperAdmin } from "../utils/rbac.util";
 
 export interface AuthenticatedRequest extends Request {
   user?: User;
@@ -78,6 +78,14 @@ export class JwtAuthGuard implements CanActivate {
     const effectiveRole = resolveEffectiveRole(user, org);
     const area = Reflect.getMetadata("path", context.getClass()) as string;
     const route = Reflect.getMetadata("path", context.getHandler()) as string;
+    if (
+      org.suspended &&
+      area !== "superadmin" &&
+      !(area === "auth" && (route === "me" || route === "logout")) &&
+      !(area === "workspace" && route === "switch")
+    ) {
+      throw new ForbiddenException("Workspace suspended by platform administrator.");
+    }
     const access = org.accessRules?.find((rule) => rule.userId === user.id);
     const exempt =
       area === "auth" ||
@@ -92,7 +100,7 @@ export class JwtAuthGuard implements CanActivate {
       writes &&
       !user.factor &&
       (posting || area==="commerce" || area==="benchmarks" || area==="platform" || area==="revenue" || area==="success" || (area==="billing"&&route==="renewal") || (area==="ai" && /^(accuracy|automation)\//.test(route)) ||
-        ["claims", "finance", "tax", "margins", "reconciliation"].includes(area) ||
+        ["operations","claims", "finance", "tax", "margins", "reconciliation"].includes(area) ||
         (area === "enterprise" && route.includes("review")))
     )
       throw new ForbiddenException(

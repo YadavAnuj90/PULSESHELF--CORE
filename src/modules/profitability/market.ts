@@ -118,8 +118,10 @@ const lift = z
     holdoutSales: money,
   })
   .strict();
-const schemas = { shelf, search, ads, geo, promotion, economics, lift };
+const seller=z.object({...place,product:tag,seller:tag,event:z.enum(["approved","revoked","observed"]),reference:text}).strict();
+const schemas = { seller,shelf, search, ads, geo, promotion, economics, lift };
 export const formats = {
+  seller:seller.keyof().options.join(","),
   geo: geo.keyof().options.join(","),
   promotion: promotion.keyof().options.join(","),
   economics: economics.keyof().options.join(","),
@@ -130,7 +132,7 @@ export const formats = {
 };
 export const feed = z
   .object({
-    kind: z.enum(["shelf", "search", "ads", "geo", "promotion", "economics", "lift"]),
+    kind: z.enum(["seller","shelf", "search", "ads", "geo", "promotion", "economics", "lift"]),
     csv: z.string().max(300000).min(1),
   })
   .strict();
@@ -168,6 +170,7 @@ type Search = z.infer<typeof search>;
 type Ad = z.infer<typeof ads>;
 type Command = z.infer<typeof requestAction> | z.infer<typeof receipt> | z.infer<typeof saving>;
 type Payload =
+  | ({kind:"seller"} & z.infer<typeof seller>)
   | ({ kind: "shelf" } & Shelf)
   | ({ kind: "search" } & Search)
   | ({ kind: "ads" } & Ad)
@@ -248,6 +251,11 @@ function validateObservation(x: Extract<Payload, { store: string }>, kind: strin
     !scope.some((p) => "city" in p && p.city !== x.city),
     "Conflicting city for this PIN and store",
   );
+  if(x.kind==="seller"){
+   check(only(scope,"shelf").some(p=>p.owner==="own"&&p.sku===x.sku&&p.product===x.product&&p.at<=x.at),"Map your product on shelf before recording its seller");
+   check(!only(scope,"seller").some(p=>p.product===x.product&&p.seller===x.seller&&p.at===x.at&&(p.event==="observed")===(x.event==="observed")),"Duplicate or conflicting seller record");
+   return;
+  }
   if (x.kind === "geo") {
     check(!only(scope, "geo").some((p) => p.at === x.at), "Duplicate store coordinates");
     return;
@@ -524,6 +532,16 @@ export function report(events: MarketEvent[], now = Date.now()) {
   const alerts: { type: string; label: string; ids: string[] }[] = [];
   const alert = (type: string, label: string, ...ids: string[]) =>
     alerts.push({ type, label, ids });
+  const sellers=buckets(only(all,"seller"),s=>key(group(s),s.product,s.seller)).flatMap(list=>{
+   list.sort(chronological);
+   const last=list.filter(x=>x.event==="observed").at(-1);
+   if(!last)return [];
+   const rule=list.filter(x=>x.event!=="observed"&&x.at<=last.at).at(-1);
+   const fresh=now-Date.parse(last.at)<=ttl;
+   const status=rule?.event==="approved"?"Approved":rule?.event==="revoked"?"Revoked":"Unverified";
+   if(fresh&&status!=="Approved")alert("Check seller",last.platform+" · "+last.pin+" · "+last.product+" · "+last.seller+" · "+status,last.id,...(rule?[rule.id]:[]));
+   return [{...last,status,fresh,rule:rule?.reference,ids:list.map(x=>x.id)}];
+  });
   const products = buckets(shelves, skuKey).map((list) => {
     const x = list.at(-1)!,
       prev = list.at(-2),
@@ -949,7 +967,7 @@ export function report(events: MarketEvent[], now = Date.now()) {
     revision: events.length,
     asOf: new Date(now).toISOString(),
     formats,
-    products,
+    sellers,products,
     geography,
     comparisons,
     alerts,

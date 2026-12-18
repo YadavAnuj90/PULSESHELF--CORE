@@ -25,7 +25,7 @@ const SupplyWriteSchema = z.object({ revision: z.string(), action }).strict();
 @Roles("founder", "ca", "ops")
 export class SupplyController {
   constructor(private readonly db: DatabaseService) {}
-  private async read(u: User) {
+  async read(u: User) {
     const f = { organizationId: u.activeOrganizationId };
     const org = await this.db.findOne("organizations", { id: f.organizationId });
     check(org && org.workspaceMode !== "SANDBOX", "Supply desk requires a live workspace");
@@ -97,7 +97,12 @@ export class SupplyController {
       const { d, role } = await this.read(u);
       if (parsed.data.revision !== revision(d))
         throw new ConflictException("Workspace changed. Reload before submitting.");
-      const { event, bins } = change(d, parsed.data.action, u, role);
+      return this.commit(d,parsed.data.action,u,role);
+    });
+  }
+  async commit(d:Data, input:Parameters<typeof change>[1], u:User, role:string){
+      const organizationId=u.activeOrganizationId;
+      const { event, bins } = change(d, input, u, role);
       for (const id of new Set(event.payload.changes.map((x) => x.after.lot))) {
         const lot = d.inventoryBatches.find((x) => x.id === id)!;
         const qtyAvailable = [...bins.values()]
@@ -112,7 +117,7 @@ export class SupplyController {
         if (!ok) throw new ConflictException("Stock changed");
       }
       await this.db.insertOne("supplyEvents", event);
+      d.supplyEvents.push(event);
       return { id: event.id, asn: event.payload.delivery?.asn };
-    });
   }
 }

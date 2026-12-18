@@ -46,3 +46,14 @@ export function canRoleViewCogs(
   // ops never sees COGS
   return false;
 }
+
+export function resolveIsSuperAdmin(user?: Pick<User, "email" | "isSuperAdmin"> | null): boolean {
+  if (!user) return false;
+  if (user.isSuperAdmin === true) return true;
+  const allowlist = (process.env.SUPERADMIN_EMAILS ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowlist.length === 0) return false;
+  return allowlist.includes(String(user.email ?? "").trim().toLowerCase());
+}

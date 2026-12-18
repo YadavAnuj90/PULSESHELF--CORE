@@ -73,6 +73,7 @@ export const UpsertPinCodeMonitorSchema = z.object({
 });
 
 export const PollPinCodeMonitorsSchema = z.object({
+  monitorId:z.string().trim().min(1).optional(),
   liveProbe: z.boolean().optional().default(false),
   overrides: z
     .array(

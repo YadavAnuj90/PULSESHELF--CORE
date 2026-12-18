@@ -1,3 +1,4 @@
+import {event,observation as observeStock} from "./operations";
 import {
   BadRequestException,
   ConflictException,
@@ -1304,7 +1305,9 @@ export class SimulatorService {
       { sort: { createdAt: -1 } },
     );
 
-    const recent=monitors.filter(m=>m.observationSource&&m.lastCheckedAt&&Date.now()-Date.parse(m.lastCheckedAt)<=86400000)
+    const org=await this.db.findOne("organizations",{id:orgId});
+    const ageLimit=(org?.pinSchedule?.minutes||1440)*60000;
+    const recent=monitors.filter(m=>m.enabled&&m.observationSource&&m.lastCheckedAt&&Date.now()>=Date.parse(m.lastCheckedAt)&&Date.now()-Date.parse(m.lastCheckedAt)<=ageLimit)
     const oosCount = recent.filter((m) => m.lastStatus === "OOS").length;
     const lowStockCount = recent.filter((m) => m.lastStatus === "LOW_STOCK").length;
     const inStockCount = recent.filter((m) => m.lastStatus === "IN_STOCK").length;
@@ -1321,7 +1324,7 @@ export class SimulatorService {
         inStockCount,
         totalBleedDailyInr,
       },
-      monitors,
+      monitors:monitors.map(m=>recent.includes(m)?m:{...m,lastStatus:undefined,lastOnHandEstimate:undefined,lastEtaMinutes:undefined}),
     };
   }
 
@@ -1340,7 +1343,7 @@ export class SimulatorService {
           ? "ZP"
           : dto.platform === "Instamart"
             ? "SW"
-            : "MN";
+            : dto.platform==="BigBasket"?"BB":"MN";
     const darkStoreCode = dto.darkStoreCode?.trim() || `${prefix}-${dto.pinCode}`;
 
     const existing = await this.db.findOne("pinCodeMonitors", {
@@ -1350,6 +1353,7 @@ export class SimulatorService {
       internalSku: code,
     });
 
+    if(existing&&existing.darkStoreCode!==darkStoreCode)throw new BadRequestException("Remove the previous monitor before changing stores.");
     const record: PinCodeMonitorRecord = {
       id: existing?.id ?? `pin_${randomToken(6)}`,
       organizationId: orgId,
@@ -1400,10 +1404,11 @@ export class SimulatorService {
     return { ok: true, deletedId: id };
   }
 
-  async pollPinCodeMonitors(user: User, dto: PollPinCodeMonitorsDto) {
+  async pollPinCodeMonitors(user: User, dto: PollPinCodeMonitorsDto, scheduled?: {id:string;freshMinutes:number}) {
     const orgId = user.activeOrganizationId;
     const monitors=await this.db.findMany("pinCodeMonitors",{organizationId:orgId})
-    const activeMonitors = monitors.filter((m) => m.enabled);
+    const activeMonitors = monitors.filter((m) => m.enabled && (!scheduled || m.id===scheduled.id) && (!dto.monitorId || dto.monitorId===m.id));
+    if(!activeMonitors.length&&(scheduled||dto.monitorId))throw new BadRequestException("Monitor unavailable");
     if (activeMonitors.length === 0) {
       return {
         ok: true,
@@ -1419,6 +1424,7 @@ export class SimulatorService {
     const overrideMap = new Map((dto.overrides ?? []).map((o) => [o.monitorId, o]));
 
     const driver = dto.liveProbe ? "external_webhook" : "manual_entry";
+    if(overrideMap.size!==(dto.overrides?.length??0))throw new BadRequestException("Duplicate PIN observation");
     if(dto.liveProbe && overrideMap.size)throw new BadRequestException("Do not mix manual and provider observations")
     type Observation={monitorId:string;status:string;onHandEstimate?:number;etaMinutes?:number;observedAt?:string}
     const data=new Map<string,Observation>(overrideMap)
@@ -1430,7 +1436,7 @@ export class SimulatorService {
         if(!resp.ok)throw new Error()
         const payload=await resp.json() as {results:Observation[]}
         for(const r of payload.results){
-          if(data.has(r.monitorId)||!r.observedAt||!(Date.now()-Date.parse(r.observedAt)>=0&&Date.now()-Date.parse(r.observedAt)<=86400000))throw new Error()
+          if(data.has(r.monitorId)||!r.observedAt||!(Date.now()-Date.parse(r.observedAt)>=0&&Date.now()-Date.parse(r.observedAt)<=(scheduled?.freshMinutes??1440)*60000))throw new Error()
           data.set(r.monitorId,r)
         }
       }catch{throw new BadRequestException("Missing, stale or invalid PIN feed. Stock unchanged.")}
@@ -1439,6 +1445,10 @@ export class SimulatorService {
       const v=data.get(m.id)
       return !v || !["OOS","LOW_STOCK","IN_STOCK"].includes(v.status)||!Number.isSafeInteger(v.onHandEstimate)||v.onHandEstimate!<0||((v.status==="OOS")!==(v.onHandEstimate===0))||!Number.isSafeInteger(v.etaMinutes)||v.etaMinutes!<0
     }))throw new BadRequestException("Complete measured stock and ETA required for every monitor. Stock unchanged.")
+    return this.db.runTransaction(async()=>{
+    await this.db.lockFinance(orgId);
+    const history=await this.db.findMany("operationsEvents",{organizationId:orgId},{sort:{sequence:1}});
+    const transitions:string[]=[];
     const syncRows: SyncDarkStoresDto["rows"] = [];
     let oosDetected = 0;
     let lowStockDetected = 0;
@@ -1448,18 +1458,21 @@ export class SimulatorService {
       if (status === "OOS") oosDetected++;
       else if (status === "LOW_STOCK") lowStockDetected++;
 
-      await this.db.updateOne(
-        "pinCodeMonitors",
-        { id: mon.id, organizationId: orgId },
-        {
-          lastStatus: status,
-          lastOnHandEstimate: onHandEstimate,
-          lastEtaMinutes: etaMinutes,
-          lastCheckedAt: observation.observedAt??now,
-          observationSource:dto.liveProbe?"PIN provider":"Declared by "+user.email,
-        },
-      );
-
+      const current=await this.db.findOne("pinCodeMonitors",{id:mon.id,organizationId:orgId});
+      if(!current?.enabled||current.darkStoreCode!==mon.darkStoreCode) throw new BadRequestException("Monitor changed. Retry.");
+      const patch={lastStatus:status,lastOnHandEstimate:onHandEstimate,lastEtaMinutes:etaMinutes,
+        lastCheckedAt:observation.observedAt??now,observationSource:dto.liveProbe?"PIN provider":"Declared by "+user.email};
+      if(current.lastCheckedAt && Date.parse(current.lastCheckedAt)>Date.parse(patch.lastCheckedAt))throw new BadRequestException("Older stock observation ignored");
+      if(current.lastCheckedAt===patch.lastCheckedAt && (current.lastStatus!==status||current.lastOnHandEstimate!==onHandEstimate)) throw new BadRequestException("Conflicting stock observation");
+      const entry=observeStock({...current,...patch},history);
+      if(entry?.kind==="stock"){
+        const record=event(user,history.length+1,entry);
+        await this.db.insertOne("operationsEvents",record);
+        history.push(record);
+        if(entry.status!==entry.previous&&(entry.previous||entry.status!=="IN_STOCK"))
+          transitions.push([entry.platform,entry.pin,entry.sku,entry.status].join(" · "));
+      }
+      await this.db.updateOne("pinCodeMonitors",{id:mon.id,organizationId:orgId},patch);
       syncRows.push({
         platform: mon.platform,
         city: mon.city,
@@ -1497,10 +1510,12 @@ export class SimulatorService {
       polledCount: activeMonitors.length,
       oosDetected,
       lowStockDetected,
+      transitions,
       darkStoreSummary: radarSync.summary,
       monitors: refreshed.monitors,
       summary: refreshed.summary,
     };
+    });
   }
 
   /**

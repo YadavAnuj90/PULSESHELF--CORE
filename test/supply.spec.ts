@@ -169,6 +169,10 @@ describe("Plan 07 supply", () => {
       400,
     );
     await act({ kind: "inspect", asn, scans: scans.map((s) => ({ ...s, mrp: "60" })) }, 400);
+    await act({ kind: "pack", asn }, 400);
+    await act({ kind: "pick", asn });
+    await act({ kind: "inspect", asn, scans }, 400);
+    await act({ kind: "pack", asn });
     await act({ kind: "inspect", asn, scans });
     await act({ kind: "approve", asn }, 400);
     const o = (await db.findOne("organizations", { id: org }))!,
@@ -189,6 +193,7 @@ describe("Plan 07 supply", () => {
     ).body;
     checker = "Bearer " + reviewer.token;
     auth = checker;
+    await get("operations").expect(200).expect(r=>expect(r.body.orders).toEqual([]));
     await get("supply")
       .expect(200)
       .expect((r) => expect(r.body.lines).toHaveLength(0));
@@ -250,7 +255,18 @@ describe("Plan 07 supply", () => {
     );
     expect(d.batches.find((x: any) => x.id === "first").profit).toBe(4500);
   });
-  it("conserves multi-warehouse stock, quarantines recalls and uses demand history", async () => {
+  it("limits customer returns to accepted lots and quarantines received units",async()=>{
+ const op=async(action:object,status=201)=>(await post("operations").send({version:(await get("operations")).body.version,action}).expect(status)).body;
+ const x={kind:"rma",direction:"Customer",party:"Minutes",lot:"first",warehouse,source:"free",reason:"Damage",evidence:"RET1",expected:"0",qty:3,asn};
+ await op({...x,qty:4},400);
+ const {id}=await op(x);
+ await op({...x,evidence:"RET2"},400);
+ const y={kind:"returnStep",id,stage:"In transit",evidence:"AWB"};
+ await op(y);await op({...y,stage:"Received"});
+ const batch=(await read()).batches.find((b:{id:string})=>b.id==="first");
+ expect(batch.bins[0]).toMatchObject({free:0,quarantine:3});
+ });
+ it("conserves multi-warehouse stock, quarantines recalls and uses demand history", async () => {
     const base = { lot: "old", warehouse, qty: 2 };
     await act({ ...base, kind: "transfer", to: "West" });
     await act({ ...base, kind: "damage" }, 400);
@@ -292,6 +308,8 @@ describe("Plan 07 supply", () => {
       shipment: asn,
       evidence: "Customer confirmed quarantine",
     });
+    await act({ kind: "closeRecall", lot: "first" },400);
+    await act({kind:"rtv",lot:"first",warehouse,source:"quarantine",qty:3});
     await act({ kind: "closeRecall", lot: "first" });
     await act({ kind: "revise", po: "Zepto", due: day(1) });
     const r = await act({
@@ -303,9 +321,14 @@ describe("Plan 07 supply", () => {
       appointment: day(1),
     });
     await act({ kind: "revise", po: "Zepto", due: day(2) }, 400);
+    await act({kind:"withdraw",po:"Zepto"},400);
     await act({ kind: "cancel", asn: r.asn });
     const d = await read();
     expect(d.lines.find((x: any) => x.platform === "Zepto").remaining).toBe(5);
     expect(d.batches.find((x: any) => x.id === "late").bins[0].free).toBe(1);
+    await act({kind:"withdraw",po:"Minutes"},400);
+    await act({kind:"withdraw",po:"Zepto"});
+    expect((await read()).lines.find((x:{platform:string})=>x.platform==="Zepto").state).toBe("Cancelled");
+    await act({kind:"withdraw",po:"Zepto"},400);
   });
 });

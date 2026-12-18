@@ -1,3 +1,5 @@
+import {effectiveSlab, commissionReview} from "./commission";
+import {sumInr} from "../../common/finance";
 import {
   BadRequestException,
   Injectable,
@@ -278,48 +280,6 @@ export class RateCardsService {
     return this.list(user);
   }
 
-  private pickEffectiveSlab(
-    cards: RateCard[],
-    platform: QCommPlatform,
-    skuOrCategory?: string,
-    transactionDate?: string
-  ): RateCard | null {
-    const platCards = cards.filter((c) => c.platform === platform);
-    if (platCards.length === 0) return null;
-
-    const txDate = transactionDate ? transactionDate.slice(0, 10) : null;
-    const filterByDate = (list: RateCard[]) => {
-      if (!txDate) return list;
-      const inRange = list.filter((c) => {
-        const start = (c.effectiveFrom || "1970-01-01").slice(0, 10);
-        const end = (c.effectiveTo ?? "9999-12-31").slice(0, 10);
-        return txDate >= start && txDate <= end;
-      });
-      return inRange.length > 0 ? inRange : list;
-    };
-
-    const sortLatest = (list: RateCard[]) =>
-      list
-        .slice()
-        .sort((a, b) => (b.effectiveFrom || "").localeCompare(a.effectiveFrom || ""));
-
-    if (skuOrCategory) {
-      const skuCards = platCards.filter(
-        (c) => c.categoryOrSku.toUpperCase() === skuOrCategory.toUpperCase()
-      );
-      if (skuCards.length > 0) {
-        return sortLatest(filterByDate(skuCards))[0] ?? null;
-      }
-    }
-
-    const defaultCards = platCards.filter((c) => c.categoryOrSku === "DEFAULT");
-    if (defaultCards.length > 0) {
-      return sortLatest(filterByDate(defaultCards))[0] ?? null;
-    }
-
-    return sortLatest(filterByDate(platCards))[0] ?? null;
-  }
-
   async resolveEffectiveRateCard(params: {
     organizationId: string;
     platform: QCommPlatform;
@@ -330,7 +290,7 @@ export class RateCardsService {
       organizationId: params.organizationId,
       platform: params.platform,
     });
-    return this.pickEffectiveSlab(
+    return effectiveSlab(
       cards,
       params.platform,
       params.skuOrCategory,
@@ -365,44 +325,8 @@ export class RateCardsService {
     const driftRows = payouts
       .filter((p) => p.grossSalesInr > 0)
       .map((p) => {
-        const card = this.pickEffectiveSlab(
-          cards,
-          p.platform,
-          p.internalSku,
-          p.payoutDate
-        );
         const sku = skuByCode.get(p.internalSku.toUpperCase());
-        const actualCommissionPct = Number(
-          ((p.commissionInr / p.grossSalesInr) * 100).toFixed(2)
-        );
-        const contractedCommissionPct = card?.commissionPct ?? null;
-        const expectedCommissionInr =
-          contractedCommissionPct !== null
-            ? Math.round(p.grossSalesInr * (contractedCommissionPct / 100))
-            : null;
-        const overchargeInr =
-          expectedCommissionInr !== null
-            ? Math.max(0, p.commissionInr - expectedCommissionInr)
-            : 0;
-        const driftPct =
-          contractedCommissionPct !== null
-            ? Number((actualCommissionPct - contractedCommissionPct).toFixed(2))
-            : 0;
-
-        let driftStatus:
-          | "COMMISSION_CREEP"
-          | "WITHIN_CONTRACT"
-          | "FAVORABLE_RATE"
-          | "NO_RATE_CARD" = "WITHIN_CONTRACT";
-
-        if (!card) {
-          driftStatus = "NO_RATE_CARD";
-        } else if (driftPct > 0.5 && overchargeInr > 50) {
-          driftStatus = "COMMISSION_CREEP";
-        } else if (driftPct < -0.5) {
-          driftStatus = "FAVORABLE_RATE";
-        }
-
+        const { card, actualCommissionPct, contractedCommissionPct, expectedCommissionInr, overchargeInr, driftPct, driftStatus } = commissionReview(p,cards);
         return {
           payoutId: p.id,
           poNumber: p.poNumber,
@@ -425,14 +349,8 @@ export class RateCardsService {
 
     const creepingRows = driftRows.filter((r) => r.driftStatus === "COMMISSION_CREEP");
     const noRateCardRows = driftRows.filter((r) => r.driftStatus === "NO_RATE_CARD");
-    const totalOverchargeRecoverableInr = creepingRows.reduce(
-      (s, r) => s + r.overchargeInr,
-      0
-    );
-    const totalActualCommissionInr = driftRows.reduce(
-      (s, r) => s + r.actualCommissionInr,
-      0
-    );
+    const totalOverchargeRecoverableInr = sumInr(creepingRows,r=>r.overchargeInr);
+    const totalActualCommissionInr = sumInr(driftRows,r=>r.actualCommissionInr);
 
     const byPlatform = (["Blinkit", "Zepto", "Instamart", "Minutes","BigBasket"] as const).map(
       (platform) => {

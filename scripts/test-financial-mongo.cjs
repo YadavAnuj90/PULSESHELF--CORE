@@ -8,7 +8,7 @@ async function test() {
       [
         require.resolve("jest/bin/jest"),
         "--runInBand",
-        "financial-core","assurance.spec","plan13-ai-intelligence",
+        "operations.spec","financial-core","assurance.spec","plan13-ai-intelligence",
         "integration-automation",
         "investigation","claims-desk","finance-desk","margins","supply","planning","market-intelligence","action-centre","enterprise","platform.spec","benchmarks.spec","commerce.spec","customer-success","revenue",
       ],

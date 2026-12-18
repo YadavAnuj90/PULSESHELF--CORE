@@ -321,4 +321,15 @@ describe("Plan 08 market", () => {
       delete process.env.MARKET_FEEDS_JSON;
     }
   });
+
+ it("checks seller permission as of the observed timestamp",()=>{
+ const ctx={organizationId:org,actor:"Test",authorId:"seller",signed:false,source:"test"};
+ const products=append([],data("shelf",shelf(6,"4")),ctx);
+ const seller=[ago(5)+","+place+",P1,T1,approved,D1",ago(4)+","+place+",P1,T1,observed,D2",ago(3)+","+place+",P1,T1,revoked,D3"];
+ const events=[...products,...append(products,data("seller",seller.join("\n")),ctx)];
+ expect(report(events).sellers[0].status).toBe("Approved");
+ events.push(...append(events,data("seller",ago(1)+","+place+",P1,T1,observed,D4"),ctx));
+ expect(report(events).sellers[0].status).toBe("Revoked");
+ expect(report(events).alerts.some(x=>x.type==="Check seller")).toBe(true);
+ });
 });

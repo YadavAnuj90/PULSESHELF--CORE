@@ -64,6 +64,7 @@ export const action = z.discriminatedUnion("kind", [
     .strict(),
   z.object({ kind: z.literal("accept"), ...order, due: date }),
   z.object({ kind: z.literal("reject"), ...order }),
+  z.object({kind:z.literal("withdraw"),...order}),
   z.object({ kind: z.literal("revise"), ...order, due: date }),
   z.object({
     kind: z.literal("reserve"),
@@ -73,6 +74,8 @@ export const action = z.discriminatedUnion("kind", [
     dispatch: date,
     appointment: date,
   }),
+  z.object({kind:z.literal("pick"),...shipment}),
+  z.object({kind:z.literal("pack"),...shipment}),
   z.object({ kind: z.literal("cancel"), ...shipment }),
   z.object({ kind: z.literal("inspect"), ...shipment, scans: z.array(scan).min(1) }),
   z.object({ kind: z.literal("approve"), ...shipment }),
@@ -111,7 +114,7 @@ export const action = z.discriminatedUnion("kind", [
     evidence: ref,
   }),
 ]);
-type Action = z.infer<typeof action>;
+type Action = z.infer<typeof action>|{kind:"returnQuarantine";lot:string;warehouse:string;qty:number;evidence:string};
 type Of<K extends Action["kind"]> = Extract<Action, { kind: K }>;
 type Picked = {
   lot: string;
@@ -135,7 +138,7 @@ type Delivery = {
   asn: string;
   key: string;
   state:
-    | "Reserved"
+    | "Picked" | "Packed" | "Reserved"
     | "Inspected"
     | "Approved"
     | "Dispatched"
@@ -228,7 +231,7 @@ export function remaining(l: Lot, at: string) {
 }
 export function project(d: Data) {
   const bins = new Map<string, Bin>(),
-    orders = new Map<string, { po: PO; due: string; rejected: boolean }>(),
+    orders = new Map<string, { po: PO; due: string; withdrawn:boolean; rejected: boolean }>(),
     ships = new Map<string, Delivery>(),
     recalls = new Map<string, string>(),
     plans = new Map<string, Of<"plan">>(),
@@ -248,7 +251,7 @@ export function project(d: Data) {
   for (const { payload: e } of d.supplyEvents) {
     const a = e.input;
     if (e.po && e.key)
-      orders.set(e.key, { po: e.po, due: "due" in a ? a.due : "", rejected: a.kind === "reject" });
+      orders.set(e.key, { po: e.po, due: "due" in a ? a.due : "", withdrawn:a.kind==="withdraw",rejected: a.kind === "reject" });
     if (e.delivery) ships.set(e.delivery.asn, structuredClone(e.delivery));
     for (const { after } of e.changes) bins.set(binKey(after.lot, after.warehouse), { ...after });
     if (a.kind === "recall") recalls.set(a.lot, "Open");
@@ -275,7 +278,7 @@ export function project(d: Data) {
     );
   return { bins, orders, ships, recalls, plans, history, lots, products, imports };
 }
-const inProgress = (s: Delivery) => ["Reserved", "Inspected", "Approved"].includes(s.state);
+const inProgress = (s: Delivery) => ["Reserved", "Picked", "Packed", "Inspected", "Approved"].includes(s.state);
 const occupied = (s: Delivery) => (s.state === "Cancelled" ? 0 : (s.grn?.grnAcceptedQty ?? s.qty));
 function pendingRecall(id: string, d: Data, shipments: Delivery[]) {
   return shipments
@@ -325,7 +328,7 @@ export function change(
     e.key = key;
     if (input.kind === "reserve") {
       check(
-        prior && !prior.rejected && prior.po.id === po.id,
+        prior && !prior.withdrawn && !prior.rejected && prior.po.id === po.id,
         "Accept this PO version before reserving",
       );
       check(
@@ -383,7 +386,10 @@ export function change(
         qty: input.qty,
       };
     } else {
-      if (input.kind === "revise") {
+      if(input.kind==="withdraw"){
+        check(prior&&!prior.rejected&&!prior.withdrawn&&prior.po.id===po.id,"Choose an accepted PO");
+        check(linked.every(s=>s.state==="Cancelled")&&!d.grnRecords.some(g=>line(g)===key)&&!d.payoutRecords.some(p=>line(p)===key)&&!d.reconciliations.some(r=>!r.inactive&&line(r)===key),"Cancel reservations first. Orders with shipment or settlement evidence cannot be withdrawn.");
+      }else if (input.kind === "revise") {
         check(prior && !linked.some(inProgress), "Cancel outstanding reservations before revising");
         check(
           po.poQty >= sum(linked.map(occupied)),
@@ -425,7 +431,11 @@ export function change(
         );
       }
     }
-    if (input.kind === "cancel") {
+    if(input.kind==="pick"){
+      check(s.state==="Reserved","Reserve before picking");s.state="Picked";
+    }else if(input.kind==="pack"){
+      check(s.state==="Picked","Pick before packing");s.state="Packed";
+    }else if (input.kind === "cancel") {
       check(inProgress(s), "Only pending dispatches can be cancelled");
       for (const p of s.picks) {
         const b = bin(p.lot, p.warehouse);
@@ -435,7 +445,7 @@ export function change(
       }
       s.state = "Cancelled";
     } else if (input.kind === "inspect") {
-      check(inProgress(s), "Cannot inspect after dispatch");
+      check(inProgress(s)&&s.state!=="Picked", "Pack picked goods before inspection and inspect before dispatch");
       verify(input.scans);
       s.scans = input.scans;
       s.inspector = user.id;
@@ -494,7 +504,7 @@ export function change(
   } else if ("lot" in input) {
     const l = lots.get(input.lot);
     check(l, "Unknown batch");
-    if (input.kind === "recall") {
+    if(input.kind==="returnQuarantine"){const b=bin(l.id,input.warehouse);b.quarantine=safe(b.quarantine+input.qty)}else if (input.kind === "recall") {
       check(!recalls.has(l.id), "Already recalled");
       for (const b of bins.values())
         if (b.lot === l.id) {
@@ -618,7 +628,7 @@ export function report(d: Data, finance: boolean) {
     );
     const cash = sum(advice.map((x) => x.payload.amount));
     const full = po.poQty > 0 && accepted === po.poQty;
-    const state = decision?.rejected
+    const state = decision?.withdrawn?"Cancelled":decision?.rejected
       ? "Rejected"
       : !decision
         ? "Received"
@@ -671,6 +681,7 @@ export function report(d: Data, finance: boolean) {
           );
       });
     }
+    const costed=linked.flatMap(s=>s.picks.map((p,i)=>({qty:s.accepted?.[i]??0,cost:p.cost}))).filter(p=>p.qty>0);
     const grns = d.grnRecords.filter(
       (g) => line(g) === key && !shipments.some((s) => s.grn?.id === g.id),
     );
@@ -699,6 +710,8 @@ export function report(d: Data, finance: boolean) {
       minimum: threshold(po, d.rateCards, due || now),
       financial: finance
         ? {
+            contribution: matched&&costed.length&&costed.every(p=>p.cost!=null)?safe(net-sum(costed.map(p=>safe(p.qty*p.cost!)))):null,
+            orderValue:safe(paisa(po.unitLandingPriceInr)*po.poQty),
             status: matched
               ? "Cash matched"
               : open
@@ -727,7 +740,7 @@ export function report(d: Data, finance: boolean) {
   ].map((sku) => {
     const plan = plans.get(sku),
       daily = new Map<string, number>();
-    for (const x of lines.filter((x) => norm(x.sku) === sku && x.state !== "Rejected")) {
+    for (const x of lines.filter((x) => norm(x.sku) === sku && x.state !== "Rejected" && x.state!=="Cancelled")) {
       const created = x.versions.find((v) => v.id === x.id)?.created;
       const date = created && new Date(Date.parse(created) + 19800000).toISOString().slice(0, 10);
       if (date) daily.set(date, safe((daily.get(date) ?? 0) + x.qty));
