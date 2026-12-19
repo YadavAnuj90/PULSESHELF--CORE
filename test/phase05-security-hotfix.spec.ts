@@ -191,7 +191,11 @@ describe("PHASE 0.5 Security Hotfix Regression Suite", () => {
         .send({ name: "Rogue Buyer Brand" })
         .expect(403);
 
-      await db.updateOne("organizations", { id: orgAId }, { plan: "partner" });
+      await db.updateOne(
+        "organizations",
+        { id: orgAId },
+        { plan: "partner", paidUntil: new Date(Date.now() + 30 * 86_400_000).toISOString() },
+      );
 
       const created = await request(app.getHttpServer())
         .post("/api/workspace/organizations")

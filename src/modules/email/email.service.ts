@@ -30,6 +30,7 @@ export class EmailService {
   }
 
   async sendTransactional(params: {
+    idempotencyKey?:string;
     to: string;
     subject: string;
     text: string;
@@ -63,6 +64,7 @@ export class EmailService {
         method: "POST",
         headers: {
           Authorization: `Bearer ${ENV.resendApiKey}`,
+          ...(params.idempotencyKey?{"Idempotency-Key":params.idempotencyKey}:{}),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({

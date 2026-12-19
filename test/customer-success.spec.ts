@@ -108,7 +108,7 @@ describe("Customer success", () => {
       id: "plan_1",
       period: "monthly",
       interval: 1,
-      item: { currency: "INR", amount: 1769900 },
+      item: { currency: "INR", amount: 1769882 },
     };
     try {
       reply({ ...plan, interval: 2 });
@@ -120,7 +120,7 @@ describe("Customer success", () => {
       reply({ id: "sub_QA", plan_id: "plan_1", short_url: "https://rzp.io/qa" });
       await post("billing/renewal").send({ action: "resume", confirm: true }).expect(201);
       const at = Math.floor(Date.now() / 1000);
-      const webhook = (event: string, amount = 1769900) => {
+      const webhook = (event: string, amount = 1769882) => {
         const msg = {
           event,
           created_at: at,
@@ -161,7 +161,7 @@ describe("Customer success", () => {
         id: "plan_2",
         period: "yearly",
         interval: 1,
-        item: { currency: "INR", amount: (base + Math.round(base * 0.18)) * 100 },
+        item: { currency: "INR", amount: base * 100 + Math.round(base * 18) },
       });
       reply({ id: "sub_QA" });
       await post("billing/renewal")
@@ -178,6 +178,52 @@ describe("Customer success", () => {
       );
     } finally {
       stub.mockRestore();
+    }
+  });
+  it("handles unavailable checkout without activating or replaying an ambiguous payment", async () => {
+    const { body } = await request(app.getHttpServer())
+      .post("/api/auth/signup")
+      .send({
+        name: "Checkout QA",
+        brandName: "Network QA",
+        role: "brand",
+        email: "network@example.com",
+        password: "Password@123",
+      })
+      .expect(201);
+    const checkout = () =>
+      request(app.getHttpServer())
+        .post("/api/billing/checkout")
+        .set("Authorization", "Bearer " + body.token)
+        .send({ plan: "growth", billingCycle: "monthly" });
+    const failure = (code: string) =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("private-message"), { code }),
+      });
+    const stub = jest.spyOn(global, "fetch").mockRejectedValue(failure("ECONNRESET"));
+    const log = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await checkout().expect(503);
+      expect(result.body.error).toContain("Razorpay checkout");
+      expect(stub).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("ECONNRESET"));
+      expect(JSON.stringify(log.mock.calls)).not.toContain("private-message");
+      const orgId = body.activeOrganization.id;
+      expect((await db.findOne("organizations", { id: orgId }))?.paidUntil).toBeFalsy();
+      expect((await db.findOne("subscriptionInvoices", { organizationId: orgId }))?.status).toBe(
+        "FAILED",
+      );
+      stub
+        .mockRejectedValueOnce(failure("EAI_AGAIN"))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ id: "order_network", amount: 1769882, currency: "INR" })),
+        );
+      const recovered = await checkout().expect(201);
+      expect(recovered.body.orderId).toBe("order_network");
+      expect(stub).toHaveBeenCalledTimes(3);
+    } finally {
+      stub.mockRestore();
+      log.mockRestore();
     }
   });
 });

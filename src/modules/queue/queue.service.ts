@@ -30,6 +30,7 @@ export class QueueService implements OnModuleDestroy {
     string,
     Promise<{ job: BackgroundJob; result: Record<string, unknown> }>
   >();
+  private readonly localLocks = new Set<string>();
 
   constructor(private readonly db: DatabaseService) {
     if (ENV.redisUrl && ENV.queueDriver !== "memory") {
@@ -236,6 +237,42 @@ export class QueueService implements OnModuleDestroy {
       { id: jobId },
       { ...patch, updatedAt: new Date().toISOString() },
     );
+  }
+
+  async withDistributedLock<T>(
+    key: string,
+    ttlMs: number,
+    fn: () => Promise<T>,
+  ): Promise<{ acquired: boolean; result?: T }> {
+    const lockKey = `pulseshelf:lock:${key}`;
+    if (this.redis) {
+      const token = randomToken(8);
+      try {
+        const res = await this.redis.set(lockKey, token, "PX", ttlMs, "NX");
+        if (res !== "OK") return { acquired: false };
+        try {
+          const result = await fn();
+          return { acquired: true, result };
+        } finally {
+          const script =
+            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+          await this.redis.eval(script, 1, lockKey, token).catch(() => {});
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Redis lock unavailable for "${key}" (${(err as Error).message}); falling back to local lock.`,
+        );
+      }
+    }
+
+    if (this.localLocks.has(lockKey)) return { acquired: false };
+    this.localLocks.add(lockKey);
+    try {
+      const result = await fn();
+      return { acquired: true, result };
+    } finally {
+      this.localLocks.delete(lockKey);
+    }
   }
 
   async listJobs(organizationId: string): Promise<BackgroundJob[]> {

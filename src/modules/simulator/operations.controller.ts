@@ -1,3 +1,5 @@
+import {capacity} from "../billing/policy";
+import {account,access as billingAccess} from "../billing/policy";
 import {
   Body,
   Controller,
@@ -28,6 +30,8 @@ import { catalogProviders, isInbox, markets } from "../connectors/providers";
 import { accounting } from "../connectors/journals";
 import { sheetConfig, readOrders } from "../connectors/order-sheet";
 import { exceptions, incidents, replenishment, suppliers, quality } from "./operations-review";
+import { carriers } from "./shipping.controller";
+import { postOrder, orderBooks, billingOptions } from "./order-books";
 import { forecast, localDemand, returns } from "./fulfilment";
 import { reconcile } from "../connectors/commerce";
 import { SimulatorService } from "./simulator.service";
@@ -75,6 +79,9 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
     const version = sha256Hex(
       JSON.stringify([
         revision(d),
+        d.financeEvents.length,
+        d.sorSnapshots,
+        d.payoutRecords.map((p) => [p.id, p.netPaidInr, p.expectedNetInr]),
         history.length,
         d.reconciliations.map((r) => [
           r.id,
@@ -126,16 +133,25 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
       }
       const shipments = grouped(supply.shipments, (x) => x.key);
       const timeline = grouped(supply.events, (x) => x.payload.key);
+      const books = finance ? orderBooks(d) : undefined;
+      const tracking = grouped(history, (e) =>
+        e.payload.kind === "registerCarrier" || e.payload.kind === "tracking"
+          ? e.payload.asn
+          : undefined,
+      );
       const orders = supply.lines.map((l) => {
         return {
           ...l,
+          books: books?.(l.platform, l.po, l.sku),
           owner: owners.get(l.id) || "",
           value: l.financial?.orderValue ?? null,
           shipments: (shipments.get(l.key) || []).map((x) => ({
             asn: x.asn,
+            tracking: (tracking.get(x.asn) || []).map((e) => e.payload),
             state: x.state,
             qty: x.qty,
             appointment: x.appointment,
+            model: x.po.supplyModel,
             dispatch: x.dispatch,
             delivery: x.delivery,
             picks: x.picks.map((p, i) => ({
@@ -150,7 +166,7 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
           })),
           timeline: (timeline.get(l.key) || []).map((x) => ({
             step: x.payload.input.kind,
-            evidence:x.payload.input.evidence,
+            evidence: x.payload.input.evidence,
             at: x.createdAt,
             by: x.actor,
           })),
@@ -215,6 +231,8 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
         finance,
         user: u.id,
         orders,
+        billing: finance ? billingOptions(d) : [],
+        carriers: carriers(org.id),
         forecasts: supply.forecasts.map((f) => forecast(f)),
         localDemand: localDemand(alerts, supply),
         returns: returns(history, finance),
@@ -291,12 +309,16 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
       const free = (lot: string, warehouse: string) =>
         [...bins.values()].find((b) => b.lot === lot && b.warehouse === warehouse)?.free;
       let entry;
-      if (a.kind === "orders" || a.kind === "sheet") {
+      if (a.kind === "invoice" || a.kind === "settle") {
+        const ids = await postOrder(this.db, d, org, u, role, a);
+        entry = make({ kind: "posting", ids });
+      } else if (a.kind === "orders" || a.kind === "sheet") {
         check(finance, "Founder or CA required to import commercial terms");
         const id = randomUUID(),
           csv = a.kind === "orders" ? a.csv : sheetCsv,
           rows = intake(csv, d, u, id, a.kind === "sheet");
         if (!rows.length) return { imported: 0 };
+        await capacity(this.db,organizationId,{orders:rows.length});
         for (const r of rows) await this.db.insertOne("poRecords", r);
         entry = make({
           kind: "orders",
@@ -313,6 +335,24 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
           results: compare(a.csv, d.reconciliations),
         });
       } else {
+        if (a.kind === "registerCarrier") {
+          const ship = project(d).ships.get(a.asn);
+          check(
+            ship &&
+              ["Approved", "Dispatched"].includes(ship.state) &&
+              carriers(org.id).includes(a.carrier),
+            "Choose a configured carrier and approved or dispatched shipment",
+          );
+          check(
+            !history.some(
+              (e) =>
+                e.payload.kind === "registerCarrier" &&
+                (e.payload.asn === a.asn ||
+                  (e.payload.carrier === a.carrier && e.payload.tracking === a.tracking)),
+            ),
+            "Tracking already assigned",
+          );
+        }
         if (a.kind === "bulk") {
           const lines = report(d, finance).lines;
           check(
@@ -634,8 +674,9 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
           !schedule?.minutes ||
           !org.pinNext ||
           org.pinNext > now ||
+          org.suspended ||
           org.workspaceMode === "SANDBOX" ||
-          (org.paidUntil && org.paidUntil < now)
+          !billingAccess(await account(this.db,org)).writable
         )
           continue;
         const user = await this.db.findOne("users", { id: schedule.owner });

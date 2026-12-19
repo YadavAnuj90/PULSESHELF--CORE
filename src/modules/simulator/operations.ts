@@ -8,7 +8,7 @@ import type {
   ReconciliationItem,
 } from "../../database/database.types";
 import { balance, paisa, safe, variance } from "../../common/finance";
-import { check, norm, today } from "../tax/finance";
+import { check, norm } from "../tax/finance";
 import type { Data } from "./supply";
 
 const ref = z.string().trim().min(1).max(160);
@@ -17,7 +17,47 @@ const units = z.number().int().positive().max(10000000);
 const amount = z.string().regex(/^\d{1,9}(\.\d{1,2})?$/);
 const evidence = { evidence: ref };
 const csv = z.string().min(1).max(500000);
+const billingLine = z.object({
+  asn: ref,
+  snapshot: ref.optional(),
+  units: units.optional(),
+  gross: amount,
+  igst: amount,
+  cgst: amount,
+  sgst: amount,
+});
 export const command = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("registerCarrier"), asn: ref, carrier: ref, tracking: ref }),
+  z.object({
+    kind: z.literal("invoice"),
+    ...billingLine.shape,
+    extra: z.array(billingLine).max(49).default([]),
+    invoice: tag,
+    seller: ref,
+    sellerAddress: ref,
+    sellerGstin: tag.refine((v) => /^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]$/.test(v)),
+    buyer: ref,
+    buyerAddress: ref,
+    place: ref,
+    gstin: tag,
+    hsn: ref,
+    date: z.string().date(),
+    due: z.string().date(),
+  }),
+  z.object({
+    kind: z.literal("settle"),
+    saleId: ref,
+    payout: ref,
+    mode: z.enum(["new", "existing"]),
+    receipt: amount.optional(),
+    bank: ref.optional(),
+    utr: tag,
+    amount,
+    tcs: amount,
+    tds: amount,
+    date: z.string().date(),
+    reference: ref,
+  }),
   z.object({
     kind: z.literal("bulk"),
     lines: z.array(ref).min(1).max(100),
@@ -101,8 +141,11 @@ export const command = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("review"), id: ref, approved: z.boolean(), ...evidence }),
 ]);
 type Command = z.infer<typeof command>;
+export type OrderPosting = Extract<Command, { kind: "invoice" | "settle" }>;
 type Payload =
-  | Exclude<Command, { csv: string }>
+  | import("./shipping.controller").CarrierUpdate
+  | { kind: "posting"; ids: string[] }
+  | Exclude<Command, { csv: string } | OrderPosting>
   | { kind: "orders"; evidence: string; ids: string[]; digest: string; source: string }
   | { kind: "reference"; evidence: string; results: ReturnType<typeof compare> }
   | {
@@ -128,7 +171,11 @@ export type OperationsEvent = {
   createdAt: string;
   payload: Payload;
 };
-export function event(user: User, sequence: number, payload: Payload): OperationsEvent {
+export function event(
+  user: Pick<User, "activeOrganizationId" | "email" | "id">,
+  sequence: number,
+  payload: Payload,
+): OperationsEvent {
   return {
     id: randomUUID(),
     organizationId: user.activeOrganizationId,

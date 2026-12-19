@@ -9,6 +9,7 @@ import type { DatabaseSchema } from "./database.types";
 import {
   AuditLogModel,
   BankSettlementModel,
+  BillingSequenceModel,
   BriefLogModel,
   ColumnMappingModel,
   ContactMessageModel,
@@ -111,6 +112,7 @@ const EMPTY_DB: DatabaseSchema = {
   teamInvites: [],
   briefLogs: [],
   subscriptionInvoices: [],
+  billingSequences: [],
   jobs: [],
   pilotLeads: [],
   contactMessages: [],
@@ -160,6 +162,7 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   teamInvites: TeamInviteModel,
   briefLogs: BriefLogModel,
   subscriptionInvoices: SubscriptionInvoiceModel,
+  billingSequences: BillingSequenceModel,
   jobs: JobModel,
   pilotLeads: PilotLeadModel,
   contactMessages: ContactMessageModel,
@@ -359,6 +362,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       teamInvites: parsed.teamInvites ?? [],
       briefLogs: parsed.briefLogs ?? [],
       subscriptionInvoices: parsed.subscriptionInvoices ?? [],
+      billingSequences: parsed.billingSequences ?? [],
       jobs: parsed.jobs ?? [],
       pilotLeads: parsed.pilotLeads ?? [],
       contactMessages: parsed.contactMessages ?? [],
@@ -446,6 +450,34 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     const session=this.txSession.getStore();
     if(!this.mongoConnected || !session)return;
     await OrganizationModel.updateOne({id:organizationId},{$inc:{auditRevision:1}},{session});
+  }
+
+  // Atomic per-FY GST invoice / credit note sequence generator (CGST Rule 46(b)).
+  async nextSequence(key: string): Promise<number> {
+    const now = new Date().toISOString();
+    if (this.mongoConnected) {
+      const session = this.txSession.getStore() ?? undefined;
+      const doc = (await BillingSequenceModel.findOneAndUpdate(
+        { id: key },
+        { $inc: { seq: 1 }, $set: { updatedAt: now } },
+        { upsert: true, new: true, session },
+      ).lean()) as { seq: number } | null;
+      return doc?.seq ?? 1;
+    }
+
+    return this.runTransaction(async () => {
+      const store = this.jsonTxActive.getStore();
+      if (!store) throw new Error("Sequence transaction unavailable");
+      if (!Array.isArray(store.billingSequences)) store.billingSequences = [];
+      let entry = store.billingSequences.find((s) => s.id === key);
+      if (!entry) {
+        entry = { id: key, seq: 0, updatedAt: now };
+        store.billingSequences.push(entry);
+      }
+      entry.seq += 1;
+      entry.updatedAt = now;
+      return entry.seq;
+    });
   }
 
   // Long-running read-only checks share a point in time without holding a write transaction.

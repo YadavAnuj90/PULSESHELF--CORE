@@ -1,3 +1,4 @@
+import {limits,account,access as billingAccess} from "../billing/policy";
 import {
   BadRequestException,
   ForbiddenException,
@@ -224,6 +225,8 @@ export class TeamService {
           )) ?? targetUser;
       }
 
+      const payer=await account(this.db,org);
+      if(!billingAccess(payer).writable || (!org.memberIds.includes(targetUser.id)&&org.memberIds.length>=limits(payer).seats)) throw new ForbiddenException("Review subscription and available team seats");
       const memberIds = org.memberIds.includes(targetUser.id)
         ? org.memberIds
         : [...org.memberIds, targetUser.id];

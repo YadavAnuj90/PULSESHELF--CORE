@@ -92,6 +92,9 @@ export const ENV = {
   whatsappToken: process.env.WHATSAPP_TOKEN ?? "",
   whatsappPhoneId: process.env.WHATSAPP_PHONE_ID ?? "",
   whatsappTemplateName: process.env.WHATSAPP_TEMPLATE_NAME ?? "",
+  billingSupplierName: process.env.BILLING_SUPPLIER_NAME ?? "",
+  billingSupplierGstin: process.env.BILLING_SUPPLIER_GSTIN ?? "",
+  billingSupplierAddress: process.env.BILLING_SUPPLIER_ADDRESS ?? "",
 };
 
 export function getPlatformSessionCookieName(secure = ENV.cookieSecure): string {

@@ -1,3 +1,4 @@
+import {capacity} from "../billing/policy";
 import { z } from "zod";
 import {
   accounting,
@@ -224,7 +225,11 @@ export class ConnectorsService {
         record,
       );
       if (!updated) throw new BadRequestException("Source busy. Retry after sync.");
-    } else await this.db.insertOne("erpConnections", record);
+    } else await this.db.runTransaction(async()=>{
+      await this.db.lockFinance(orgId);
+      await capacity(this.db,orgId,{integrations:1});
+      await this.db.insertOne("erpConnections",record);
+    });
     await this.audit.record({
       organizationId: orgId,
       actor: user,

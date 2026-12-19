@@ -1,3 +1,4 @@
+import {access,limits,trialEnd} from "../billing/policy";
 import {commissionReview} from "../rate-cards/commission";
 import {confirmed} from "../profitability/market";
 import { TaxService } from "../tax/tax.service";
@@ -25,7 +26,6 @@ import { slugify } from "../../common/utils/slug.util";
 import { DatabaseService } from "../../database/database.service";
 import type { Organization, User } from "../../database/database.types";
 import { AuditService } from "../audit/audit.service";
-import { PLAN_CATALOG } from "../billing/billing.service";
 import { StorageService } from "../storage/storage.service";
 import type {
   CreateOrganizationDto,
@@ -281,18 +281,10 @@ export class WorkspaceService {
     const ownedOrgs = await this.db.findMany("organizations", {
       ownerUserId: dbUser.id,
     });
-    if (ownedOrgs.length > 0) {
-      const maxBrandsAllowed = ownedOrgs.reduce(
-        (max, o) => Math.max(max, PLAN_CATALOG[o.plan]?.maxBrands ?? 1),
-        1,
-      );
-      if (ownedOrgs.length >= maxBrandsAllowed) {
-        throw new ForbiddenException(
-          `Your current plan allows up to ${maxBrandsAllowed} brand workspace(s). Upgrade to Agency & CA Partner (₹39,999/mo) for up to 20 brands.`,
-        );
-      }
-    }
-
+    const parent =
+      ownedOrgs.find((o) => !o.billingParent && o.workspaceMode !== "SANDBOX") ??
+      ownedOrgs.find((o) => !o.billingParent);
+    if(!parent)throw new ForbiddenException("Owner billing account required");
     const baseSlug = slugify(dto.name);
     const existingSlug = await this.db.findOne("organizations", { slug: baseSlug });
     const uniqueSlug = existingSlug ? `${baseSlug}-${randomToken(2)}` : baseSlug;
@@ -315,7 +307,9 @@ export class WorkspaceService {
         },
       ],
       channels: ["Blinkit", "Zepto", "Instamart", "Minutes","BigBasket"],
-      plan: "partner",
+      plan: access(parent).plan,
+      billingParent:parent.id,
+      trialEndsAt:trialEnd(parent),
       workspaceMode: "LIVE",
       cogsHiddenForAgency: true,
       mondayBriefEnabled: true,
@@ -323,6 +317,10 @@ export class WorkspaceService {
     };
 
     await this.db.runTransaction(async () => {
+      await this.db.lockFinance(parent.id);
+      const current=await this.db.findOne("organizations",{id:parent.id});
+      if(!current||!access(current).writable||await this.db.count("organizations",{ownerUserId:dbUser.id})>=limits(current).brands)
+        throw new ForbiddenException("Brand limit reached. Review your subscription in Billing.");
       await this.db.insertOne("organizations", org);
       await this.db.updateOne("users", { id: dbUser.id }, { activeOrganizationId: org.id });
     });

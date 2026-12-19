@@ -65,6 +65,15 @@ export type AuditAction =
   | "RATE_CARD_DELETED"
   | "BILLING_CHECKOUT_CREATED"
   | "BILLING_SUBSCRIBED"
+  | "BILLING_REVIEW"
+  | "BILLING_MANAGED"
+  | "BILLING_INVOICE_EMAILED"
+  | "BILLING_INVOICE_ZIP_EXPORTED"
+  | "BILLING_REMINDER_SENT"
+  | "PLATFORM_REFUND_REQUESTED"
+  | "PLATFORM_BILLING_DUNNING_RUN"
+  | "PLATFORM_OFFLINE_INVOICE_RECORDED"
+  | "PLATFORM_GSTR1_EXPORTED"
   | "BRIEF_DISPATCHED"
   | "INVENTORY_BATCH_SAVED"
   | "DARK_STORE_SYNCED"
@@ -262,6 +271,10 @@ export interface Organization {
   financeRevision?:number;
   accessRules?: Array<{userId:string;department:string;profile:string;read:string[];write:string[];approve:boolean}>
   supportDays?: number
+  meters?:{month:string;ai:number;api:number;automations:number};
+  billingParent?: string;
+  trialEndsAt?: string;
+  billingProfile?: import("../modules/billing/policy").Profile;
   recurring?: import("../modules/billing/renewals").Recurring;
   paidUntil?: string
   suspended?: boolean
@@ -506,6 +519,7 @@ export interface PayoutRecord {
 }
 
 export interface SorStockRecord {
+  reportDate?: string;
   id: string;
   organizationId: string;
   batchId: string;
@@ -714,8 +728,49 @@ export interface BriefLog {
   sentAt: string;
 }
 
+export interface InvoiceTaxSnapshot {
+  capturedAt: string;
+  supplierName: string;
+  supplierGstin: string;
+  supplierAddress?: string;
+  supplierStateCode: string;
+  buyerLegalName: string;
+  buyerGstin?: string;
+  buyerAddress?: string;
+  buyerStateCode?: string;
+  buyerEmail?: string;
+  sacCode: "998314";
+  gstRatePct: 18;
+  isInterState: boolean;
+  taxablePaisa: number;
+  cgstPaisa: number;
+  sgstPaisa: number;
+  igstPaisa: number;
+  totalPaisa: number;
+  snapshotHash: string;
+}
+
+export interface BillingSequenceRecord {
+  id: string;
+  seq: number;
+  updatedAt: string;
+}
+
 export interface SubscriptionInvoice {
+  terms?: import("../modules/billing/policy").Terms;
+  refunds?: import("../modules/billing/policy").Refund[];
+  notifiedAt?: string;
+  lastEventAt?: number;
+  review?: string;
   liveCapture?:boolean;
+  draftReference?: string;
+  creditNoteNumber?: string;
+  paymentMethod?: "RAZORPAY" | "AUTOPAY" | "NEFT" | "SANDBOX";
+  utrNumber?: string;
+  tdsDeductedInr?: number;
+  notes?: string;
+  expiredAt?: string;
+  taxSnapshot?: InvoiceTaxSnapshot;
   id: string;
   organizationId: string;
   plan: "growth" | "scale" | "partner";
@@ -727,7 +782,7 @@ export interface SubscriptionInvoice {
   razorpayOrderId: string;
   razorpayPaymentId?: string;
   invoiceNumber: string;
-  status: "PAID" | "PENDING" | "FAILED" | "REFUNDED";
+  status: "PAID" | "PENDING" | "FAILED" | "REFUNDED" | "EXPIRED";
   issuedAt: string;
   paidAt?: string;
   refundedAt?: string;
@@ -1038,6 +1093,7 @@ export interface DatabaseSchema {
   teamInvites: TeamInvite[];
   briefLogs: BriefLog[];
   subscriptionInvoices: SubscriptionInvoice[];
+  billingSequences: BillingSequenceRecord[];
   jobs: BackgroundJob[];
   pilotLeads: PilotLead[];
   contactMessages: ContactMessage[];

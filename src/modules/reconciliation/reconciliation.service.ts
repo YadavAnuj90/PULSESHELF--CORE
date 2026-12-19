@@ -388,10 +388,17 @@ export class ReconciliationService {
                 p.internalSku === po.internalSku,
             );
 
+            const latestGrnDate =
+              matchingGrns
+                .map((g) => g.grnDate)
+                .sort()
+                .pop() ?? po.createdAt.slice(0, 10);
+
             const rateCard = await this.rateCards.resolveForPlatform(
               orgId,
               po.platform,
               po.internalSku,
+              latestGrnDate,
             );
             const effectiveCreditDays = rateCard?.creditDays ?? po.creditDays;
             const windowDays = rateCard?.disputeWindowDays ?? 15;
@@ -407,12 +414,6 @@ export class ReconciliationService {
                 poNumber: po.poNumber,
                 internalSku: po.internalSku,
               });
-            const latestGrnDate =
-              matchingGrns
-                .map((g) => g.grnDate)
-                .sort()
-                .pop() ?? po.createdAt.slice(0, 10);
-
             // Net Debit Notes against Credit Note reversals
             const grossDnInr = sumInr(
               poDns.filter((d) => d.reason === "RTV"),
@@ -1456,7 +1457,12 @@ export class ReconciliationService {
         organizationId: user.activeOrganizationId,
         batchId: rec.sourceBatches?.[0] ?? rec.batchId,
       }),
-      this.rateCards.resolveForPlatform(user.activeOrganizationId, rec.platform, rec.internalSku),
+      this.rateCards.resolveForPlatform(
+        user.activeOrganizationId,
+        rec.platform,
+        rec.internalSku,
+        rec.docDate?.slice(0, 10),
+      ),
     ]);
 
     return { rec, org, batch, rateCard };

@@ -1,4 +1,4 @@
-import {PLAN_CATALOG} from "../billing/billing.service"
+import {limits,account} from "../billing/policy";
 import {
   BadRequestException,
   ConflictException,
@@ -142,7 +142,7 @@ export class SkusService {
   private async capacity(organizationId:string){
     await this.db.lockFinance(organizationId)
     const org=await this.db.findOne("organizations",{id:organizationId})
-    if(!org||await this.db.count("skus",{organizationId})>=PLAN_CATALOG[org.plan].maxSkus)throw new BadRequestException("SKU plan limit reached")
+    if(!org||await this.db.count("skus",{organizationId})>=limits(await account(this.db,org)).skus)throw new BadRequestException("SKU plan limit reached")
   }
   async create(user: User, dto: CreateSkuDto) {
     const orgId = user.activeOrganizationId;

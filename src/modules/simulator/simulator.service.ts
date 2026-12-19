@@ -1,3 +1,4 @@
+import {capacity} from "../billing/policy";
 import {event,observation as observeStock} from "./operations";
 import {
   BadRequestException,
@@ -1378,6 +1379,9 @@ export class SimulatorService {
       createdAt: existing?.createdAt ?? now,
     };
 
+    await this.db.runTransaction(async()=>{
+    await this.db.lockFinance(orgId);
+    if(!existing)await capacity(this.db,orgId,{pins:1});
     await this.db.upsertOne(
       "pinCodeMonitors",
       {
@@ -1388,6 +1392,7 @@ export class SimulatorService {
       },
       record,
     );
+    });
 
     const list = await this.getPinCodeMonitors(user);
     return { ...list, monitor: record };

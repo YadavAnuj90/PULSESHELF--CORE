@@ -1,3 +1,4 @@
+import {account,access as billingAccess} from "../billing/policy";
 import { dailyRevenue } from "../reconciliation/revenue.controller";
 import {
   BadRequestException,
@@ -84,7 +85,7 @@ export class AssuranceService implements OnModuleInit, OnModuleDestroy {
           after = org.id;
           if (
             org.workspaceMode === "SANDBOX" ||
-            (org.paidUntil && Date.parse(org.paidUntil) < Date.now())
+            !billingAccess(await account(this.db,org)).writable
           )
             continue;
           const day = new Date(start + 19800000).toISOString().slice(0, 10);
@@ -111,7 +112,7 @@ export class AssuranceService implements OnModuleInit, OnModuleDestroy {
     if (
       !org ||
       org.workspaceMode === "SANDBOX" ||
-      (org.paidUntil && Date.parse(org.paidUntil) < Date.now())
+      !billingAccess(await account(this.db,org)).writable
     )
       return { skipped: true };
     const id = organizationId + "-" + day;

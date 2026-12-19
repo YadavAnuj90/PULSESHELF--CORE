@@ -1,7 +1,7 @@
 import { allocate } from "../profitability/margins";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { check, norm, today, active } from "../tax/finance";
+import { check, norm, today, active, scheduledInvoices, invoiceItems, invoiceCovers, invoiceAllocation } from "../tax/finance";
 import { paisa, safe, balance } from "../../common/finance";
 import type {
   DatabaseSchema,
@@ -183,7 +183,7 @@ export type Data = Pick<
   | "reconciliations"
   | "payoutRecords"
   | "financeEvents"
->;
+> & Partial<Pick<DatabaseSchema, "sorSnapshots">>;
 const day = 86400000;
 const days = (end: string, start: string) => (Date.parse(end) - Date.parse(start)) / day;
 const sum = (nums: number[]) => nums.reduce((a, b) => safe(a + b), 0);
@@ -605,6 +605,8 @@ export function report(d: Data, finance: boolean) {
     revenue = new Map<string, number>(),
     units = new Map<string, number>();
   const books = active(d.financeEvents);
+  const allocation = invoiceAllocation(books);
+  const invoiceBalances = new Map(scheduledInvoices(d.financeEvents, now).map(x => [x.id, x.balance]));
   const lines = [...new Set([...imports.keys(), ...orders.keys()])].map((key) => {
     const versions = imports.get(key) ?? [],
       decision = orders.get(key),
@@ -627,6 +629,15 @@ export function report(d: Data, finance: boolean) {
         !books.some((y) => y.payload.kind === "RETURN" && y.payload.utr === x.payload.utr),
     );
     const cash = sum(advice.map((x) => x.payload.amount));
+    const payoutGap = sum(paid.map(x => paisa(x.expectedNetInr))) - net;
+    const resolved = sum(claims.map(x => {
+      const b = balance(x);
+      return safe(b.recoveredPaisa + b.writtenOffPaisa);
+    }));
+    const unexplained = payoutGap !== 0 && payoutGap !== resolved;
+    const allocationsMatch = paid.every(p =>
+      sum(advice.filter(e => e.payload.payoutId === p.id).map(e => e.payload.amount)) === paisa(p.netPaidInr)
+    );
     const full = po.poQty > 0 && accepted === po.poQty;
     const state = decision?.withdrawn?"Cancelled":decision?.rejected
       ? "Rejected"
@@ -655,12 +666,28 @@ export function report(d: Data, finance: boolean) {
     if (linked.some((x) => x.grn?.grnRejectedQty)) warnings.push("GRN rejection");
     if (linked.some((x) => x.picks.some((p) => recalls.has(p.lot))))
       warnings.push("Recall exposure");
+    if (finance && unexplained) warnings.push("Review expected and actual payout difference");
     if (full && !paid.length) warnings.push("Missing payout");
+    const invoiceRows = books.filter(({ id, payload: r }) =>
+      invoiceBalances.has(id) && invoiceCovers(r,po.platform,po.poNumber,po.internalSku)
+    );
+    const invoiceOpen = sum(invoiceRows.map(r =>
+      allocation(r.payload, po.poNumber, invoiceBalances.get(r.id)!)
+    ));
+    const sharedOpen = invoiceRows.some(r => r.payload.parts && invoiceBalances.get(r.id)! > 0);
+    const posted = invoiceRows.length > 0 && linked.every(ship => {
+      if(invoiceRows.some(r=>!r.payload.shipment))return true;
+      const units=sum(invoiceRows.flatMap(r=>invoiceItems(r.payload)).filter(i=>i.asn===ship.asn).map(i=>i.units));
+      return units>0 && units===(po.supplyModel==="SOR"?ship.grn?.grnAcceptedQty:ship.qty);
+    });
+    const needsInvoice = !posted && linked.some(x =>
+      ["Dispatched", "Delivered", "Received"].includes(x.state)
+    );
     const matched =
-      full &&
+      posted && invoiceOpen === 0 && !sharedOpen && full &&
       paid.length > 0 &&
       !open &&
-      cash === net &&
+      !unexplained && allocationsMatch && cash === net &&
       net > 0 &&
       !warnings.some((x) => x.includes("source"));
     if (finance && matched) {
@@ -712,13 +739,21 @@ export function report(d: Data, finance: boolean) {
         ? {
             contribution: matched&&costed.length&&costed.every(p=>p.cost!=null)?safe(net-sum(costed.map(p=>safe(p.qty*p.cost!)))):null,
             orderValue:safe(paisa(po.unitLandingPriceInr)*po.poQty),
+            invoiceOpen,
+            posted,
             status: matched
               ? "Cash matched"
               : open
                 ? "Open discrepancy"
-                : !paid.length
-                  ? "Awaiting payout"
-                  : "Review",
+                : needsInvoice
+                  ? po.supplyModel === "SOR" ? "Sell-through pending" : "Invoice needed"
+                  : invoiceOpen > 0 && paid.length
+                    ? "Invoice open"
+                    : sharedOpen
+                      ? "Shared invoice open"
+                      : !paid.length
+                        ? "Awaiting payout"
+                        : "Review",
             net,
             cash,
             open,

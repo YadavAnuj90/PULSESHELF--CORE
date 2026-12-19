@@ -30,9 +30,14 @@ export class SupplyController {
     const org = await this.db.findOne("organizations", { id: f.organizationId });
     check(org && org.workspaceMode !== "SANDBOX", "Supply desk requires a live workspace");
     const role = resolveEffectiveRole(u, org);
+    return {d:await this.load(f.organizationId),role}
+  }
+  async load(organizationId:string){
+    const f={organizationId};
     const d: Data = {
       supplyEvents: await this.db.findMany("supplyEvents", f, { sort: { sequence: 1 } }),
       inventoryBatches: await this.db.findMany("inventoryBatches", f),
+      sorSnapshots: await this.db.findMany("sorSnapshots", f),
       poRecords: await this.db.findMany("poRecords", f),
       grnRecords: await this.db.findMany("grnRecords", f),
       skus: await this.db.findMany("skus", f),
@@ -45,7 +50,7 @@ export class SupplyController {
       d.supplyEvents.every((e, i) => e.sequence === i + 1),
       "Missing supply journal entry",
     );
-    return { d, role };
+    return d;
   }
   @Get("planning")
   @ApiOperation({
@@ -100,9 +105,10 @@ export class SupplyController {
       return this.commit(d,parsed.data.action,u,role);
     });
   }
-  async commit(d:Data, input:Parameters<typeof change>[1], u:User, role:string){
+  async commit(d:Data, input:Parameters<typeof change>[1], u:Pick<User,"activeOrganizationId"|"email"|"id">, role:string,deliveredOn?:string){
       const organizationId=u.activeOrganizationId;
       const { event, bins } = change(d, input, u, role);
+      if(input.kind==="deliver"&&event.payload.delivery&&deliveredOn)event.payload.delivery.delivery=deliveredOn;
       for (const id of new Set(event.payload.changes.map((x) => x.after.lot))) {
         const lot = d.inventoryBatches.find((x) => x.id === id)!;
         const qtyAvailable = [...bins.values()]

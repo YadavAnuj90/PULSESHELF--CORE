@@ -1,3 +1,4 @@
+import { pricing, paise, snapshot, fit } from "./policy";
 import {
   BadRequestException,
   ConflictException,
@@ -11,6 +12,11 @@ import { DatabaseService } from "../../database/database.service";
 import { check } from "../tax/finance";
 import { ENV } from "../../config/env.config";
 import { PLAN_CATALOG } from "./catalog";
+import {
+  buildImmutableTaxSnapshot,
+  formatSequentialInvoiceNumber,
+  indianFinancialYearShort,
+} from "./invoice-pdf.util";
 
 const offer = z.object({
   id: z.string().regex(/^plan_[a-zA-Z0-9]+$/),
@@ -48,33 +54,88 @@ export function offers(org: Organization) {
     .map((x) => {
       const prices = PLAN_CATALOG[x.plan],
         base = x.baseInr ?? (x.cycle === "annual" ? prices.annual * 12 : prices.monthly);
-      const gst = Math.round(base * 0.18);
-      return { ...x, base, gst, total: base + gst };
+      const gst = pricing(paise(base)).gstAmountInr;
+      return { ...x, base, gst, total: pricing(paise(base)).totalAmountInr };
     });
 }
-export async function gateway(path: string, body?: object, method = body ? "POST" : "GET") {
+export async function gateway(
+  path: string,
+  body?: object,
+  method = body ? "POST" : "GET",
+  refundKey?: string,
+) {
   check(
     ENV.razorpayKeyId &&
       ENV.razorpayKeySecret &&
       (ENV.nodeEnv !== "production" || ENV.razorpayKeyId.startsWith("rzp_live_")),
     "Configure Razorpay first",
   );
-  const response = await fetch("https://api.razorpay.com/v1/" + path, {
+  const operation = method + " " + path.split("/")[0];
+  const unavailable = () =>
+    new ServiceUnavailableException(
+      path === "orders"
+        ? "Razorpay checkout is temporarily unavailable. Please try again shortly."
+        : "Razorpay could not confirm the transaction. Check its status before retrying.",
+    );
+  const options = {
     method,
     headers: {
       "Content-Type": "application/json",
+      ...(refundKey ? { "X-Refund-Idempotency": refundKey } : {}),
       Authorization:
         "Basic " + Buffer.from(ENV.razorpayKeyId + ":" + ENV.razorpayKeySecret).toString("base64"),
     },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(12000),
-  });
-  if (!response.ok) {
-    if (response.status >= 400 && response.status < 500)
-      throw new BadRequestException("Razorpay declined the requested billing change.");
-    throw new ServiceUnavailableException("Check the transaction with Razorpay before retrying.");
+  };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch("https://api.razorpay.com/v1/" + path, {
+        ...options,
+        redirect: "error",
+      });
+      if (!response.ok) {
+        console.warn(
+          JSON.stringify({ type: "razorpay", operation, status: response.status, attempt }),
+        );
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          ![408, 429].includes(response.status)
+        )
+          throw new BadRequestException("Razorpay declined the requested billing change.");
+        throw unavailable();
+      }
+      return await response.json();
+    } catch (err) {
+      if (err instanceof BadRequestException || err instanceof ServiceUnavailableException)
+        throw err;
+      const raw =
+        err instanceof Error ? (err.cause as NodeJS.ErrnoException | undefined)?.code : undefined;
+      const code =
+        typeof raw === "string" && /^[A-Z0-9_]{2,60}$/.test(raw)
+          ? raw
+          : err instanceof SyntaxError
+            ? "INVALID_RESPONSE"
+            : options.signal.aborted
+              ? "TIMEOUT"
+              : "NETWORK_ERROR";
+      // Only retry before a connection was established. Never replay an ambiguous write.
+      const retry =
+        attempt === 1 &&
+        !options.signal.aborted &&
+        [
+          "EAI_AGAIN",
+          "ECONNREFUSED",
+          "ENETUNREACH",
+          "EHOSTUNREACH",
+          "UND_ERR_CONNECT_TIMEOUT",
+        ].includes(code);
+      console.warn(JSON.stringify({ type: "razorpay", operation, code, attempt, retry }));
+      if (!retry) throw unavailable();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
   }
-  return response.json();
 }
 export function openMandate(org: Organization) {
   return (
@@ -100,7 +161,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
     token = randomUUID();
   if (input.action === "resume") {
     const org = await db.findOne("organizations", { id });
-    if (!org || org.ownerUserId !== user.id)
+    if (!org || org.billingParent || org.ownerUserId !== user.id)
       throw new ForbiddenException("Workspace owner required");
     const state = org.recurring;
     check(state && state.status === "created" && !state.pending, "No pending authorization");
@@ -116,7 +177,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
   const { old, choice } = await db.runTransaction(async () => {
     await db.lockFinance(id);
     const org = await db.findOne("organizations", { id });
-    if (!org || org.ownerUserId !== user.id)
+    if (!org || org.billingParent || org.ownerUserId !== user.id)
       throw new ForbiddenException("Only the owner can authorize billing");
     check(org.workspaceMode !== "SANDBOX", "Switch to a live workspace");
     const old = org.recurring;
@@ -141,6 +202,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
         "Choose a different plan on an active mandate",
       );
     if (input.action !== "cancel") {
+      await fit(db, org, choice.plan);
       const limits = PLAN_CATALOG[choice.plan];
       check(
         (await db.count("skus", { organizationId: id })) <= limits.maxSkus &&
@@ -162,7 +224,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
           plan.period === (choice.cycle === "annual" ? "yearly" : "monthly") &&
           plan.interval === 1 &&
           plan.item?.currency === "INR" &&
-          plan.item.amount === choice.total * 100,
+          plan.item.amount === paise(choice.total),
         "Razorpay plan price or cycle differs from the approved offer",
       );
     }
@@ -200,7 +262,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
       await db.lockFinance(id);
       const state = (await db.findOne("organizations", { id }))?.recurring;
       if (!state || state.pending !== token) throw new ConflictException("Review billing status");
-      const { pending, ...next } = state;
+      const { pending: _pending, ...next } = state;
       if (start) {
         next.id = response.id;
         next.status = "created";
@@ -217,7 +279,7 @@ export async function manageRenewal(db: DatabaseService, user: User, raw: unknow
         await db.lockFinance(id);
         const state = (await db.findOne("organizations", { id }))?.recurring;
         if (state?.pending === token) {
-          const { pending, ...next } = state;
+          const { pending: _pending, ...next } = state;
           await db.updateOne(
             "organizations",
             { id },
@@ -250,6 +312,7 @@ export async function renewalEvent(db: DatabaseService, raw: unknown) {
           entity: z.object({
             id: z.string().regex(/^sub_[a-zA-Z0-9]+$/),
             plan_id: z.string(),
+            current_start: z.number().int().positive().nullable().optional(),
             current_end: z.number().int().nullable().optional(),
             notes: z.object({ organizationId: z.string() }),
           }),
@@ -311,14 +374,25 @@ export async function renewalEvent(db: DatabaseService, raw: unknown) {
     if (charged) {
       check(
         payment &&
-          payment.amount === current.total * 100 &&
+          payment.amount === paise(current.total) &&
           sub.current_end &&
           sub.current_end > at,
         "Captured payment or renewal period mismatch",
       );
       const issuedAt = new Date(at * 1000).toISOString(),
         until = new Date(sub.current_end * 1000).toISOString();
-      const inv: SubscriptionInvoice = {
+      const fy = indianFinancialYearShort(issuedAt);
+      const seq = await db.nextSequence(`gst_inv_${fy}`);
+      const invoiceNumber = formatSequentialInvoiceNumber(fy, seq);
+      const terms = {
+        ...snapshot(
+          org,
+          sub.current_start ? new Date(sub.current_start * 1000).toISOString() : issuedAt,
+          until,
+        ),
+        list: paise(current.base),
+      };
+      const baseInv: SubscriptionInvoice = {
         organizationId: id,
         id: "inv_" + randomUUID(),
         plan: current.plan,
@@ -327,16 +401,30 @@ export async function renewalEvent(db: DatabaseService, raw: unknown) {
         gstAmountInr: current.gst,
         totalAmountInr: current.total,
         gstin: org.gstin,
-        invoiceNumber: "PS" + randomUUID().replaceAll("-", "").slice(0, 14).toUpperCase(),
+        invoiceNumber,
+        paymentMethod: "AUTOPAY",
         status: "PAID",
         liveCapture: ENV.nodeEnv === "production" && ENV.razorpayKeyId.startsWith("rzp_live_"),
+        terms,
         issuedAt,
         paidAt: issuedAt,
         razorpayOrderId: payment.order_id ?? sub.id,
         razorpayPaymentId: payment.id,
       };
+      const inv: SubscriptionInvoice = {
+        ...baseInv,
+        taxSnapshot: buildImmutableTaxSnapshot({
+          inv: baseInv,
+          org,
+          supplier: terms.supplier,
+          registration: terms.registration,
+          supplierAddress: ENV.billingSupplierAddress,
+          capturedAt: issuedAt,
+        }),
+      };
       await db.insertOne("subscriptionInvoices", inv);
       if (!org.paidUntil || until > org.paidUntil) {
+        patch.billingProfile = { ...org.billingProfile, noGrace: false, activeInvoice: inv.id };
         patch.plan = current.plan;
         patch.paidUntil = until;
       }

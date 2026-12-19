@@ -122,6 +122,7 @@ export async function financeSources(
     id: x.id,
     platform: norm(x.platform),
     po: norm(x.poNumber),
+    sku: norm(x.internalSku),
     date: x.payoutDate,
     amount: paisa(x.netPaidInr),
   }));

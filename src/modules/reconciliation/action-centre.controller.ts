@@ -1,3 +1,4 @@
+import {account,access as billingAccess} from "../billing/policy";
 import {
   Body,
   Controller,
@@ -263,7 +264,7 @@ export class CentreService {
         );
         const access=org.accessRules?.find(a=>a.userId===maker)
         check(!access||(access.write.includes("actions")&&access.approve),"Rule maker restricted")
-        check(!org.paidUntil||Date.parse(org.paidUntil)>Date.now(),"Renew subscription")
+        check(billingAccess(await account(this.db,org)).writable,"Renew subscription")
         const proposals = await this.preview(id, r);
         create = proposals.filter(
           (p) =>

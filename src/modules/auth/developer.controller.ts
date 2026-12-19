@@ -1,3 +1,4 @@
+import {account,meter,access as billingAccess} from "../billing/policy";
 import {
   Controller,
   Get,
@@ -48,7 +49,7 @@ async function eligible(db: DatabaseService, orgId: string, e: PlatformEvent, sa
     org.ownerUserId !== e.actor ||
     !permitted(org, u) ||
     (!sandbox && org.workspaceMode === "SANDBOX") ||
-    (org.paidUntil && Date.parse(org.paidUntil) < Date.now())
+    !billingAccess(await account(db,org)).writable
   )
     throw invalid();
 }
@@ -174,6 +175,7 @@ export class DeveloperController {
       await eligible(this.db, orgId, e, e.payload.sandbox);
       if (scope !== undefined && scope !== e.payload.scope)
         throw new ForbiddenException("Scope denied");
+      if(type!=="oauth"&&!e.payload.sandbox)await meter(this.db,orgId,"api");
       if (type === "oauth") {
         const key = randomUUID();
         const token = signDeveloperJwt(

@@ -7,5 +7,6 @@ import { RazorpayWebhookController } from "./razorpay-webhook.controller";
 @Module({
   controllers: [SuccessController,BillingController, RazorpayWebhookController],
   providers: [BillingService],
+  exports: [BillingService],
 })
 export class BillingModule {}

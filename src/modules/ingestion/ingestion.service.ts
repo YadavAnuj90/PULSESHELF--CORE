@@ -1,3 +1,4 @@
+import {capacity} from "../billing/policy";
 import { ReconciliationService } from "../reconciliation/reconciliation.service";
 import { senderPlatform, classify, decode } from "../connectors/documents";
 import { initialized, paisa, variance } from "../../common/finance";
@@ -457,6 +458,8 @@ export class IngestionService {
                 throw new TerminalIngestionError(
                   "Legacy import already exists. Review before reprocessing.",
                 );
+              await this.db.lockFinance(params.organizationId);
+              await capacity(this.db,params.organizationId,{records:cleanRecs.length,orders:params.docType==="PO"?parsedRecs.length:0});
               if (cleanRecs.length > 0) {
                 await this.insertInChunks("reconciliations", cleanRecs);
               }
@@ -616,6 +619,7 @@ export class IngestionService {
                     platform: rec.platform,
                     poNumber: rec.poNumber,
                     internalSku: rec.internalSku,
+                    reportDate: rec.docDate?.slice(0, 10),
                     openingStock: rec.poQty,
                     grnIn: 0,
                     soldUnits: rec.soldUnits ?? 0,

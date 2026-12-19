@@ -19,6 +19,7 @@ import { slugify } from "../../common/utils/slug.util";
 import { DatabaseService } from "../../database/database.service";
 import type { Organization, User } from "../../database/database.types";
 import { AuditService } from "../audit/audit.service";
+import { access as billingAccess, account as billingAccount } from "../billing/policy";
 import { EmailService } from "../email/email.service";
 import type { ForgotPasswordDto, LoginDto, ResetPasswordDto, SignupDto } from "./dto/auth.dto";
 
@@ -96,7 +97,9 @@ export class AuthService {
           },
         ],
         channels: ["Blinkit", "Zepto"],
-        plan: dto.role === "brand" ? "pilot" : "partner",
+        plan: "pilot",
+        trialEndsAt: new Date(Date.parse(now)+14*86400000).toISOString(),
+        billingProfile: { portfolioTrial: dto.role !== "brand" },
         workspaceMode: "LIVE",
         cogsHiddenForAgency: true,
         mondayBriefEnabled: true,
@@ -214,12 +217,22 @@ export class AuthService {
 
     const effectiveRole = resolveEffectiveRole(user, activeOrganization);
     const canViewCogs = canRoleViewCogs(effectiveRole, activeOrganization);
+    let billing: ReturnType<typeof billingAccess> | null = null;
+    if (activeOrganization) {
+      const payer = await billingAccount(this.db, activeOrganization);
+      billing = billingAccess(payer);
+    }
 
+    const visible = (o: NonNullable<typeof activeOrganization>) => {
+      const {billingProfile:_profile,meters:_meters,...safe} = o;
+      return safe;
+    };
     return {
       ok: true,
       user: this.sanitizeUser(user),
-      activeOrganization,
-      organizations,
+      activeOrganization:activeOrganization?visible(activeOrganization):null,
+      organizations:organizations.map(visible),
+      billing,
       rbac: {
         effectiveRole,
         canViewCogs,

@@ -80,7 +80,7 @@ describe("PulseShelf Phase 4 — Razorpay Checkout & Webhooks, GST Tax Invoice P
       .expect(201);
 
     expect(checkoutRes.body.invoice.status).toBe("PENDING");
-    expect(checkoutRes.body.invoice.totalAmountInr).toBe(17699); // 14999 + 18% GST
+    expect(checkoutRes.body.invoice.totalAmountInr).toBe(17698.82); // 14999 + 18% GST
     invoiceId = checkoutRes.body.invoice.id;
     const orderId = checkoutRes.body.orderId;
     const fakePaymentId = "pay_verified_991";

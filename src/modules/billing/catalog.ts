@@ -13,8 +13,8 @@ export const PLAN_CATALOG: Record<
     monthly: 0,
     annual: 0,
     label: "14-Day Pilot",
-    maxBrands: 2,
-    maxSkus: 150,
+    maxBrands: 1,
+    maxSkus: 100,
   },
   growth: {
     monthly: 14999,

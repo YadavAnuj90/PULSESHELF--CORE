@@ -81,6 +81,7 @@ const { NestFactory } = req("@nestjs/core");
       ...meta,
       id: "master",
       title: "Fixture",
+      ean13Barcode: "4006381333931",
       mrp: 50,
       baseCogs: 10,
       supplyModel: "OUTRIGHT",
@@ -161,7 +162,8 @@ const { NestFactory } = req("@nestjs/core");
           if (!u.pathname.startsWith("/api/")) return route.continue();
           try {
             const r = await route.fetch({ url: api + u.pathname + u.search });
-            if (!r.ok()) errors.push(r.status() + u.pathname);
+            if (!r.ok())
+              errors.push(r.status() + u.pathname + " " + (await r.text()).slice(0, 300));
             await route.fulfill({ response: r });
           } catch {}
         });
@@ -190,7 +192,7 @@ const { NestFactory } = req("@nestjs/core");
                 name: "orders.csv",
                 mimeType: "text/csv",
                 buffer: Buffer.from(
-                  "platform,po,sku,units,unit_price,model,credit_days\nBlinkit,PN1,QA35,2,5,OUTRIGHT,7\nZepto,PN2,QA35,2,5,SOR,7",
+                  "platform,po,sku,units,unit_price,model,credit_days\nBlinkit,PN1,QA35,2,5,OUTRIGHT,7\nBlinkit,PN2,QA35,2,5,SOR,7",
                 ),
               });
               await page.locator("input[name=evidence]:visible").fill("Import QA");
@@ -208,6 +210,13 @@ const { NestFactory } = req("@nestjs/core");
                 .getByText(/Accepted · 0\/2/)
                 .first()
                 .waitFor();
+            }
+            if (name === "Orders" && role !== "founder") {
+              await page.locator("summary").filter({ hasText: "PN2" }).first().waitFor();
+              assert.equal(
+                await page.getByText("Print posted invoice").count(),
+                role === "ca" ? 2 : 0,
+              );
             }
             if (name === "Forecasts") await page.getByText(/Demand outlook/).waitFor();
             if (name === "Returns") {
@@ -291,6 +300,226 @@ const { NestFactory } = req("@nestjs/core");
             await incidents.click();
             assert((await incidents.innerText()).endsWith("0"));
             await page.getByText("Archived", { exact: true }).waitFor();
+          }
+          if (role === "founder") {
+            const supply = async () =>
+              (
+                await fetch(api + "/api/supply", {
+                  headers: { authorization: "Bearer " + founder },
+                })
+              ).json();
+            const act = async (action, token = founder) => {
+              const result = await post(
+                "supply",
+                { revision: (await supply()).revision, action: { ...action, evidence: "UI-QA" } },
+                token,
+              );
+              assert(!result.error && !result.statusCode, JSON.stringify(result));
+            };
+            const day = req("./dist/modules/tax/finance").today();
+            for (const poNumber of ["PN1", "PN2"]) {
+              const po = (
+                await db.findOne("poRecords", {
+                  organizationId: meta.organizationId,
+                  poNumber,
+                })
+              ).id;
+
+              await act({
+                kind: "reserve",
+                po,
+                qty: 2,
+                warehouse: "EAST",
+                dispatch: day,
+                appointment: day,
+              });
+              const asn = (await supply()).shipments.find((s) => s.po.id === po).asn;
+              for (const kind of ["pick", "pack"]) await act({ kind, asn });
+              await act({
+                kind: "inspect",
+                asn,
+                scans: [
+                  { lot: "lot", batch: "DEMO", ean: "4006381333931", mrp: "50", label: true },
+                ],
+              });
+              await act({ kind: "approve", asn }, tokens.ca);
+              await act({ kind: "dispatch", asn });
+              await act({ kind: "deliver", asn });
+              const source = { ...meta, platform: "Blinkit", poNumber, batchId: "test" };
+              await db.insertOne("grnRecords", {
+                ...source,
+                id: "g" + poNumber,
+                grnDate: day,
+                invoicedQty: 2,
+                grnAcceptedQty: 2,
+                grnRejectedQty: 0,
+              });
+              await act({ kind: "receive", asn, grn: "g" + poNumber, accepted: [2] });
+              await db.insertOne("payoutRecords", {
+                ...source,
+                id: "p" + poNumber,
+                payoutDate: day,
+                grossSalesInr: 10,
+                commissionInr: 0,
+                adSpendInr: 0,
+                netPaidInr: 10,
+                expectedNetInr: 10,
+              });
+            }
+            const file = {
+              platform: "Blinkit",
+              docType: "SOR_STOCK",
+              fileName: "sales.csv",
+              autoReconcile: "false",
+              content:
+                "PO Number,SKU,PO Qty,Sold Units,Closing Stock,Doc Date,Supply Model,Variance INR\nPN2,QA35,2,2,0," +
+                day +
+                ",SOR,0",
+            };
+            const upload = await post("imports/upload", file, founder);
+            assert(upload.ok, JSON.stringify(upload));
+            assert((await post("imports/upload", file, founder)).deduplicated);
+            const reports = await db.findMany("sorSnapshots", {
+              organizationId: meta.organizationId,
+            });
+            assert.equal(reports.length, 1);
+            assert.equal(reports[0].soldUnits, 2);
+            assert.equal(reports[0].reportDate, day);
+            const getDesk = async (token) =>
+              (
+                await fetch(api + "/api/operations", {
+                  headers: { authorization: "Bearer " + token },
+                })
+              ).json();
+            const opsDesk = await getDesk(tokens.ops);
+            assert.deepEqual(opsDesk.billing, []);
+            assert(opsDesk.orders.every((order) => !order.books));
+            const founderDesk = await getDesk(founder);
+            const option = founderDesk.billing.find((b) => b.po === "PN2");
+            assert.equal(option.available, 2);
+            const denied = await post(
+              "operations",
+              {
+                version: opsDesk.version,
+                action: {
+                  kind: "invoice",
+                  invoice: "DENIED",
+                  asn: option.asn,
+                  snapshot: option.snapshot,
+                  units: 2,
+                  gross: "10",
+                  seller: "QA",
+                  sellerAddress: "Pune",
+                  sellerGstin: "27ABCDE1234F1Z5",
+                  buyer: "Buyer",
+                  buyerAddress: "Mumbai",
+                  gstin: "27ABCDE1234F1Z5",
+                  place: "Pune",
+                  hsn: "1234",
+                  date: day,
+                  due: day,
+                  igst: "0",
+                  cgst: "0",
+                  sgst: "0",
+                },
+              },
+              tokens.ops,
+            );
+            assert(
+              JSON.stringify(denied).includes("Finance access required"),
+              JSON.stringify(denied),
+            );
+            assert.equal((await getDesk(founder)).version, founderDesk.version);
+            await page.goto(base + "/operations", { waitUntil: "domcontentloaded" });
+            const expand = async (po = "PN1") => {
+              const summary = page.locator("summary").filter({ hasText: po }).first();
+              await summary.waitFor();
+              if (!(await summary.evaluate((el) => el.parentElement.open))) await summary.click();
+            };
+            await expand();
+            await page.getByText(/Post shipment invoice/).click();
+            await page
+              .locator("select:visible")
+              .filter({ hasText: "Choose an eligible shipment" })
+              .selectOption({ index: 1 });
+            await page.locator("input[name=units]:visible").fill("1");
+            await page.getByText(/2 POs .*15.00/).waitFor();
+            await page.locator("input[name=units]:visible").fill("2");
+            await page.getByText(/2 POs .*20.00/).waitFor();
+            await page.setViewportSize({ width: 390, height: 820 });
+            assert(
+              await page.evaluate(
+                () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+              ),
+              "Split form overflow",
+            );
+            await page.setViewportSize({ width: 1400, height: 940 });
+            const fill = async (label, values) => {
+              const button = page.getByRole("button", { name: label, exact: true });
+              const form = button.locator("xpath=ancestor::form");
+              for (const [k, v] of Object.entries(values))
+                await form.locator("input[name=" + k + "]").fill(v);
+              for (const choice of await form.locator("select").all())
+                await choice.selectOption({ index: 1 });
+              await button.click();
+            };
+            await fill("Post invoice", {
+              invoice: "INV1",
+              due: day,
+              seller: "QA",
+              sellerAddress: "Pune",
+              sellerGstin: "27ABCDE1234F1Z5",
+              buyer: "Buyer",
+              buyerAddress: "Mumbai",
+              gstin: "27ABCDE1234F1Z5",
+              place: "Mumbai",
+              hsn: "1234",
+            });
+            await page.getByText("Print posted invoice").first().waitFor({ state: "attached" });
+            await expand();
+            const [invoiceWindow] = await Promise.all([
+              page.waitForEvent("popup"),
+              page.getByRole("button", { name: "Print posted invoice" }).click(),
+            ]);
+            const printed = await invoiceWindow.locator("body").innerText();
+            assert(
+              printed.includes("PN1") &&
+                printed.includes("PN2") &&
+                printed.includes("20.00") &&
+                printed.includes(reports[0].batchId),
+              printed,
+            );
+            await invoiceWindow.close();
+            await page
+              .locator("summary:visible")
+              .filter({ hasText: "Allocate bank receipt" })
+              .click();
+            await fill("Record allocation", {
+              bank: "QA",
+              utr: "UTR1",
+              receipt: "20",
+              reference: "REF1",
+              amount: "10",
+            });
+            await page
+              .getByText(/UTR UTR1/)
+              .first()
+              .waitFor({ state: "attached" });
+            await page.reload({ waitUntil: "domcontentloaded" });
+            await expand("PN2");
+            await page
+              .locator("summary:visible")
+              .filter({ hasText: "Allocate bank receipt" })
+              .click();
+            await page
+              .getByLabel("Use a receipt already in Finance")
+              .filter({ visible: true })
+              .check();
+            await fill("Record allocation", { utr: "UTR1", reference: "REF2", amount: "10" });
+            await page
+              .getByText(/Cash matched/)
+              .nth(1)
+              .waitFor({ state: "attached" });
           }
           if (role !== "ops") {
             await page.goto(base + "/market", { waitUntil: "domcontentloaded", timeout: 30000 });

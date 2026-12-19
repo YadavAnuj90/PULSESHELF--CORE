@@ -1,3 +1,4 @@
+import {account,meter,access as billingAccess} from "../../modules/billing/policy";
 import {
   type CanActivate,
   type ExecutionContext,
@@ -75,12 +76,13 @@ export class JwtAuthGuard implements CanActivate {
       throw new ForbiddenException("Workspace access denied for this organization.");
     }
 
+    const billing=await account(this.db,org);
     const effectiveRole = resolveEffectiveRole(user, org);
     const rawArea = Reflect.getMetadata("path", context.getClass()) as string;
     const area = rawArea === "enterprise/group" ? "platform" : rawArea;
     const route = Reflect.getMetadata("path", context.getHandler()) as string;
     if (
-      org.suspended &&
+      (org.suspended||billing.suspended) &&
       !(area === "auth" && (route === "me" || route === "logout")) &&
       !(area === "workspace" && route === "switch")
     ) {
@@ -99,7 +101,7 @@ export class JwtAuthGuard implements CanActivate {
       process.env.FINANCE_REQUIRE_MFA === "on" &&
       writes &&
       !user.factor &&
-      (posting || area==="commerce" || area==="benchmarks" || area==="platform" || area==="revenue" || area==="success" || (area==="billing"&&route==="renewal") || (area==="ai" && /^(accuracy|automation)\//.test(route)) ||
+      (posting || area==="commerce" || area==="benchmarks" || area==="platform" || area==="revenue" || area==="success" || area==="billing" || (area==="ai" && /^(accuracy|automation)\//.test(route)) ||
         ["operations","claims", "finance", "tax", "margins", "reconciliation"].includes(area) ||
         (area === "enterprise" && route.includes("review")))
     )
@@ -120,14 +122,14 @@ export class JwtAuthGuard implements CanActivate {
         throw new ForbiddenException("Reviewer privileges required for changes in this module.");
     }
     if (
-      org.paidUntil &&
-      Date.parse(org.paidUntil) < Date.now() &&
+      !billingAccess(billing).writable &&
       writes &&
       !exempt &&
       !(area==="benchmarks" && req.body?.kind==="withdraw") &&
-      !["billing", "enterprise","success"].includes(area)
+      area!=="billing" && !(area==="enterprise"&&route==="account")
     )
       throw new ForbiddenException("Subscription ended. Renew in billing to resume changes.");
+    if(writes&&area==="ai"&&/ask|copilot|predict|analy|extract/.test(route))await meter(this.db,org.id,"ai");
     req.session = session;
     req.user = user;
     req.organization = org;
@@ -161,7 +163,8 @@ export class OptionalJwtAuthGuard implements CanActivate {
         id: user.activeOrganizationId || session.orgId,
       });
       if (org && org.memberIds.includes(user.id)) {
-        const effectiveRole = resolveEffectiveRole(user, org);
+        const billing=await account(this.db,org);
+    const effectiveRole = resolveEffectiveRole(user, org);
         req.organization = org;
         req.effectiveRole = effectiveRole;
         req.canViewCogs = canRoleViewCogs(effectiveRole, org);

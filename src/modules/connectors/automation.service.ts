@@ -1,3 +1,4 @@
+import {account,meter,access as billingAccess} from "../billing/policy";
 import {
   BadRequestException,
   ConflictException,
@@ -79,10 +80,10 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
         if (
           (profile &&
             (!profile.read.includes("connectors") || !profile.write.includes("connectors"))) ||
-          (org?.paidUntil && Date.parse(org.paidUntil) < Date.now()) ||
+          (org && !billingAccess(await account(this.db,org)).writable) ||
           !user ||
           !org ||
-          org.workspaceMode === "SANDBOX" ||
+          org.suspended || org.workspaceMode === "SANDBOX" ||
           !org.memberIds.includes(user.id) ||
           !["founder", "ca"].includes(resolveEffectiveRole(user, org))
         ) {
@@ -200,6 +201,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     const catalog = catalogProviders.includes(original.provider);
     if (!checking && !catalog && !isInbox(original.provider) && !(original.provider in markets))
       throw new BadRequestException("This connector cannot pull reports");
+    await meter(this.db,organizationId,"automations");
     const c = await this.db.updateOne(
       "erpConnections",
       {

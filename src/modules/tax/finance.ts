@@ -46,7 +46,20 @@ export const templates = {
   REOPEN: "date,note",
 };
 type Kind = keyof typeof templates;
+export type InvoiceItem = {
+  asn: string;
+  po: string;
+  sku: string;
+  title: string;
+  units: number;
+  unitPrice: number;
+  snapshot?: string;
+  batch?: string;
+  sold?: number;
+};
 export type Row = {
+  items?: InvoiceItem[];
+ shipment?:{asn:string;seller:string;sellerAddress:string;sellerGstin:string;buyer:string;buyerAddress:string;place:string;sku:string;title:string;units:number;unitPrice:number};
   kind: Kind;
   date: string;
   platform: string;
@@ -94,7 +107,7 @@ export type Sources = {
     amount: number | undefined;
     date: string;
   }[];
-  payouts: { id: string; platform: string; po: string; amount: number; date: string }[];
+  payouts: { id: string; platform: string; po: string; sku?: string; amount: number; date: string }[];
   credits: {
     id: string;
     utr: string;
@@ -225,6 +238,34 @@ export function parseRows(kind: string, csv: string) {
     sale.po = sale.parts!.map((p) => p.po).join(", ");
   }
   return [...groups.values()];
+}
+export function invoiceItems(r: Row): InvoiceItem[] {
+  return r.items ?? (r.shipment ? [{ ...r.shipment, po: r.po }] : []);
+}
+export function invoiceCovers(r: Row, platform: string, po: string, sku: string) {
+  if (r.platform !== norm(platform)) return false;
+  const items = invoiceItems(r);
+  return items.length
+    ? items.some(i => i.po === norm(po) && norm(i.sku) === norm(sku))
+    : r.parts ? r.parts.some(p => p.po === norm(po)) : r.po === norm(po);
+}
+// PO allocations release cash after a bank return. Tax withheld stays applied.
+export function invoiceAllocation(rows: BookEvent[]) {
+  const returned = new Set(rows.filter(e => e.payload.kind === "RETURN").map(e => e.payload.utr));
+  const allocated = new Map<string, number>();
+  const idFor = (r: Row, po: string) => JSON.stringify([key(r), po]);
+  for (const {payload:r} of rows) {
+    if (r.kind !== "ADVICE") continue;
+    const id = idFor(r, r.po);
+    const paid = returned.has(r.utr) ? safe(r.tcs + r.tds) : gross(r);
+    allocated.set(id, safe((allocated.get(id) ?? 0) + paid));
+  }
+  return (r: Row, po: string, balance: number) => {
+    const part = r.parts?.find(p => p.po === norm(po));
+    if (!part) return balance;
+    const remaining = part.amount - (allocated.get(idFor(r, part.po)) ?? 0);
+    return Math.max(0, Math.min(balance, remaining));
+  };
 }
 export function active(events: BookEvent[]) {
   const voided = new Set(
@@ -433,17 +474,22 @@ export function append(
     if (source?.payload.parts) check(r.payoutId, "Select a payout for split invoice allocations");
     if (r.payoutId) {
       const p = s.payouts.find((x) => x.id === r.payoutId);
+      const returned = new Set(rows.filter((x) => x.kind === "RETURN").map((x) => x.utr));
       check(
         p &&
           p.platform === r.platform &&
+          (source?.payload.items
+            ? source.payload.items.some(item => item.po === p.po && norm(item.sku) === p.sku)
+            : !source?.payload.shipment || p.sku === norm(source.payload.shipment.sku)) &&
           (source?.payload.parts?.some((x) => x.po === p.po) ?? p.po === r.po) &&
-          total([...used.filter((x) => x.payoutId === p.id).map((x) => x.amount), r.amount]) <=
-            p.amount,
+          total([
+            ...used.filter((x) => x.payoutId === p.id && !returned.has(x.utr)).map((x) => x.amount),
+            r.amount,
+          ]) <= p.amount,
         "Check payout, PO and remaining payout amount",
       );
       if (source?.payload.parts) {
         const part = source.payload.parts.find((x) => x.po === p.po)!;
-        const returned = new Set(rows.filter((x) => x.kind === "RETURN").map((x) => x.utr));
         const paid = used.filter((x) => key(x) === key(r) && x.po === p.po && x.payoutId);
         check(
           total([...paid.map((x) => (returned.has(x.utr) ? x.tcs + x.tds : gross(x))), gross(r)]) <=

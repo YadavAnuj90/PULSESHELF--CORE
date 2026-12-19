@@ -1,3 +1,5 @@
+import { contractSchema, offlineInvoiceSchema, refundSchema } from "../billing/management";
+import type {z as schema} from "zod";
 import {
   Body,
   Controller,
@@ -14,7 +16,7 @@ import {
   UseGuards,
 } from "@nestjs/common";
 import type { Request, Response } from "express";
-import { ApiOkResponse, ApiOperation, ApiParam, ApiQuery, ApiTags } from "@nestjs/swagger";
+import { ApiOkResponse, ApiOperation, ApiParam, ApiProduces, ApiQuery, ApiTags } from "@nestjs/swagger";
 import {
   CurrentPlatformSession,
   CurrentPlatformUser,
@@ -343,13 +345,132 @@ export class PlatformAdminController {
     return this.platformAdmin.getBillingSummary();
   }
 
+  @Post("billing/accounts/:id/contract")
+  @HttpCode(HttpStatus.OK)
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({
+    summary: "Assign a workspace promo offer, quota add-ons, grace days, or trial extension (reauth + reason required)",
+  })
+  @ApiParam({ name: "id", description: "Root billing organization ID" })
+  @ApiZodBody(contractSchema)
+  @ApiOkResponse({ description: "Contract terms updated and audited." })
+  @ApiValidationError()
+  contract(
+    @CurrentPlatformUser() actor: PlatformUser,
+    @CurrentPlatformSession() session: PlatformSession,
+    @Headers("x-platform-reauth") header: string | undefined,
+    @Param("id") id: string,
+    @Body() raw: unknown,
+    @Req() req: Request,
+  ) {
+    return this.platformAdmin.contract(actor, session, header, id, raw, this.extractMeta(req));
+  }
+
+  @Post("billing/dunning/run")
+  @HttpCode(HttpStatus.OK)
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({
+    summary: "Run idempotent daily SaaS dunning reminder sweep (trial ending, grace, past due, recently expired)",
+  })
+  @ApiOkResponse({ description: "Dunning dispatch counts." })
+  runDunning(@CurrentPlatformUser() actor: PlatformUser, @Req() req: Request) {
+    return this.platformAdmin.runDunningSweep(actor, this.extractMeta(req));
+  }
+
+  @Get("billing/invoices/:id/pdf")
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({ summary: "Download customer SaaS Rule 46 GST Tax Invoice PDF (super_admin/billing)" })
+  @ApiParam({ name: "id", description: "Subscription invoice ID" })
+  @ApiProduces("application/pdf")
+  @ApiOkResponse({ description: "GST Tax Invoice PDF stream." })
+  async downloadInvoicePdfAdmin(@Param("id") id: string, @Res() res: Response) {
+    const { fileName, buffer } = await this.platformAdmin.getInvoicePdfForAdmin(id);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  }
+
+  @Get("billing/invoices/:id/credit-note/pdf")
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({ summary: "Download customer Sec 34 GST Credit Note PDF (super_admin/billing)" })
+  @ApiParam({ name: "id", description: "Subscription invoice ID" })
+  @ApiProduces("application/pdf")
+  @ApiOkResponse({ description: "GST Credit Note PDF stream." })
+  async downloadCreditNotePdfAdmin(@Param("id") id: string, @Res() res: Response) {
+    const { fileName, buffer } = await this.platformAdmin.getCreditNotePdfForAdmin(id);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  }
+
+  @Get("billing/gstr1/export")
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({ summary: "Export monthly/FY GSTR-1 CA Sales Register CSV (INV & Sec 34 CN rows)" })
+  @ApiQuery({ name: "month", required: false, description: "Filter by IST month YYYY-MM" })
+  @ApiQuery({ name: "fy", required: false, description: "Filter by Indian FY YYYY-YY or ALL" })
+  @ApiQuery({ name: "includeTest", required: false, description: "Include sandbox/test invoices (true/false)" })
+  @ApiProduces("text/csv")
+  @ApiOkResponse({ description: "GSTR-1 Sales Register CSV." })
+  async exportGstr1(
+    @CurrentPlatformUser() actor: PlatformUser,
+    @Query("month") month: string | undefined,
+    @Query("fy") fy: string | undefined,
+    @Query("includeTest") includeTest: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { fileName, csv } = await this.platformAdmin.exportGstr1Register(
+      actor,
+      {
+        month,
+        fy,
+        includeTest: includeTest === "true" || includeTest === "1",
+      },
+      this.extractMeta(req),
+    );
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.send(csv);
+  }
+
+  @Post("billing/offline-invoice")
+  @HttpCode(HttpStatus.OK)
+  @PlatformRoles("super_admin", "billing")
+  @ApiAuthSecurity()
+  @ApiOperation({
+    summary: "Record offline NEFT/Wire settlement, activate subscription, and issue sequential GST Tax Invoice (reauth + reason required)",
+  })
+  @ApiZodBody(offlineInvoiceSchema)
+  @ApiOkResponse({ description: "Offline invoice recorded and plan activated." })
+  @ApiValidationError()
+  recordOfflineInvoice(
+    @CurrentPlatformUser() actor: PlatformUser,
+    @CurrentPlatformSession() session: PlatformSession,
+    @Headers("x-platform-reauth") reauthHeader: string | undefined,
+    @Body(new ZodValidationPipe(offlineInvoiceSchema))
+    dto: schema.infer<typeof offlineInvoiceSchema>,
+    @Req() req: Request,
+  ) {
+    return this.platformAdmin.recordOfflineInvoice(
+      actor,
+      session,
+      reauthHeader,
+      dto,
+      this.extractMeta(req),
+    );
+  }
   @Post("billing/invoices/:id/refund")
   @HttpCode(HttpStatus.OK)
   @PlatformRoles("super_admin", "billing")
   @ApiAuthSecurity()
-  @ApiOperation({ summary: "Mark a PAID SaaS GST invoice as REFUNDED (reauth + reason required)" })
+  @ApiOperation({ summary: "Request or reconcile a subscription refund (reauth + reason required)" })
   @ApiParam({ name: "id", description: "Subscription invoice ID" })
-  @ApiZodBody(PlatformReasonOnlySchema)
+  @ApiZodBody(refundSchema)
   @ApiOkResponse({ description: "Subscription invoice refunded and audited." })
   @ApiValidationError()
   refundInvoice(
@@ -357,7 +478,7 @@ export class PlatformAdminController {
     @CurrentPlatformSession() session: PlatformSession,
     @Headers("x-platform-reauth") reauthHeader: string | undefined,
     @Param("id") id: string,
-    @Body(new ZodValidationPipe(PlatformReasonOnlySchema)) dto: PlatformReasonOnlyDto,
+    @Body(new ZodValidationPipe(refundSchema)) dto: schema.infer<typeof refundSchema>,
     @Req() req: Request,
   ) {
     return this.platformAdmin.refundInvoice(

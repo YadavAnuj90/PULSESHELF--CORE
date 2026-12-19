@@ -27,6 +27,7 @@ export const OrganizationMongoSchema = new Schema(
     channels: { type: [String], default: ["Blinkit", "Zepto"] },
     plan: { type: String, default: "pilot" },
     auditRevision:Number,
+    meters: Schema.Types.Mixed,billingParent:String,trialEndsAt:String,billingProfile:Schema.Types.Mixed,
     pinSchedule: Schema.Types.Mixed, pinNext:String, financeRevision: Number,accessRules:[Schema.Types.Mixed], supportDays:Number, recurring:Schema.Types.Mixed, paidUntil:String, suspended: Boolean, processedWebhookEventIds:[String], lastWebhookEventCreatedAt:Number,
     lockedTaxPeriods: [Schema.Types.Mixed],
     workspaceMode: { type: String, enum: ["LIVE", "SANDBOX"], default: "LIVE" },
@@ -389,7 +390,16 @@ export const SubscriptionInvoiceMongoSchema = new Schema(
     totalAmountInr: { type: Number, required: true },
     gstin: { type: String },
     razorpayOrderId: { type: String, required: true },
+    terms: Schema.Types.Mixed, refunds: Schema.Types.Mixed, notifiedAt:String,lastEventAt:Number,review:String,
     liveCapture:Boolean,invoiceNumber: { type: String, required: true },paidAt:String,razorpayPaymentId:String,
+    draftReference: String,
+    creditNoteNumber: String,
+    paymentMethod: String,
+    utrNumber: String,
+    tdsDeductedInr: Number,
+    notes: String,
+    expiredAt: String,
+    taxSnapshot: Schema.Types.Mixed,
     refundedAt: String,
     refundReason: String,
     refundedByPlatformUserId: String,
@@ -1043,6 +1053,17 @@ export const PlatformMfaChallengeMongoSchema = new Schema(
   },
   { versionKey: false, collection: "platform_mfa_challenges" },
 );
+export const BillingSequenceMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    seq: { type: Number, required: true, default: 0 },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "billing_sequences" },
+);
+export const BillingSequenceModel =
+  models.BillingSequence || model("BillingSequence", BillingSequenceMongoSchema);
+
 export const PlatformMfaChallengeModel =
   models.PlatformMfaChallenge ||
   model("PlatformMfaChallenge", PlatformMfaChallengeMongoSchema);

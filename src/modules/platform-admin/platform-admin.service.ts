@@ -1,3 +1,6 @@
+import {metrics as billingMetrics,refund,contractSchema,refundSchema,credits} from "../billing/management";
+import {requireBilling,trialEnd,day,access} from "../billing/policy";
+import type {z as schema} from "zod";
 import {
   BadRequestException,
   ConflictException,
@@ -18,6 +21,7 @@ import type {
   PlatformUser,
 } from "../../database/database.types";
 import { AuditService } from "../audit/audit.service";
+import { BillingService } from "../billing/billing.service";
 import { PLAN_CATALOG } from "../billing/catalog";
 import { metrics } from "../health/metrics";
 import {
@@ -105,6 +109,7 @@ export class PlatformAdminService {
     private readonly audit: AuditService,
     private readonly storage: StorageService,
     private readonly platformAuth: PlatformAuthService,
+    private readonly billingService: BillingService,
   ) {}
 
   async getOverview(actor: PlatformUser) {
@@ -127,7 +132,7 @@ export class PlatformAdminService {
     let suspended = 0;
     let live = 0;
     let sandbox = 0;
-    let mrrInr = 0;
+    const {mrrInr}=billingMetrics(orgs,await this.db.findMany("subscriptionInvoices",{},{sort:{issuedAt:-1}}));
     let expiredPaidUntilCount = 0;
     const nowMs = Date.now();
 
@@ -137,7 +142,7 @@ export class PlatformAdminService {
         suspended += 1;
       } else {
         active += 1;
-        mrrInr += PLAN_CATALOG[org.plan]?.monthly ?? 0;
+
       }
       if ((org.workspaceMode ?? "LIVE") === "SANDBOX") {
         sandbox += 1;
@@ -787,7 +792,7 @@ export class PlatformAdminService {
     ]);
     const orgNameById = new Map(orgs.map((o) => [o.id, o.name]));
 
-    let mrrInr = 0;
+    const stats=billingMetrics(orgs,invoices);
     const planCounts: Record<Organization["plan"], number> = {
       pilot: 0,
       growth: 0,
@@ -796,9 +801,7 @@ export class PlatformAdminService {
     };
     for (const org of orgs) {
       planCounts[org.plan] = (planCounts[org.plan] ?? 0) + 1;
-      if (!org.suspended) {
-        mrrInr += PLAN_CATALOG[org.plan]?.monthly ?? 0;
-      }
+
     }
 
     let failedPaymentCount = 0;
@@ -811,6 +814,10 @@ export class PlatformAdminService {
         organizationId: inv.organizationId,
         organizationName: orgNameById.get(inv.organizationId) ?? inv.organizationId,
         invoiceNumber: inv.invoiceNumber,
+        creditNoteNumber: inv.creditNoteNumber ?? null,
+        paymentMethod: inv.paymentMethod ?? (inv.liveCapture ? "RAZORPAY" : "SANDBOX"),
+        bankReference: inv.utrNumber ?? null,
+        tdsDeductedInr: inv.tdsDeductedInr ?? null,
         plan: inv.plan,
         billingCycle: inv.billingCycle,
         baseAmountInr: inv.baseAmountInr,
@@ -822,25 +829,37 @@ export class PlatformAdminService {
         paidAt: inv.paidAt ?? null,
         refundedAt: inv.refundedAt ?? null,
         refundReason: inv.refundReason ?? null,
+        credits: credits(inv).reduce((n,r)=>n+r.amount,0)/100,
+        pendingPaisa:inv.refunds?.find(r=>r.status==="pending")?.amount, pending:inv.refunds?.find(r=>r.status==="pending")?.key,review:inv.review,verified:!!inv.liveCapture,
       };
     });
 
-    const subscriptions = orgs.map((org) => ({
-      orgId: org.id,
-      orgName: org.name,
-      slug: org.slug,
-      plan: org.plan,
-      monthlyRateInr: PLAN_CATALOG[org.plan]?.monthly ?? 0,
-      paidUntil: org.paidUntil ?? null,
-      suspended: Boolean(org.suspended),
-      gstin: org.gstin ?? null,
-    }));
+    const subscriptions = orgs.map((org) => {
+      const st = access(org);
+      return {
+        orgId: org.id,
+        orgName: org.name,
+        slug: org.slug,
+        plan: org.plan,
+        monthlyRateInr: PLAN_CATALOG[st.plan]?.monthly ?? 0,
+        billingStatus: st.status,
+        graceDays: st.graceDays,
+        graceDaysLeft: st.graceDaysLeft,
+        graceEndsAt: st.graceEndsAt,
+        extra: org.billingProfile?.extra ?? {},
+        linked: !!org.billingParent,
+        trialEndsAt: trialEnd(org),
+        promo: org.billingProfile?.promo,
+        paidUntil: org.paidUntil ?? null,
+        suspended: Boolean(org.suspended),
+        gstin: org.gstin ?? null,
+      };
+    });
 
     return {
       ok: true,
       summary: {
-        mrrInr,
-        arrInr: mrrInr * 12,
+        ...stats,
         planCounts,
         failedPaymentCount,
         refundedCount,
@@ -851,12 +870,115 @@ export class PlatformAdminService {
     };
   }
 
+  async contract(actor:PlatformUser,session:PlatformSession,header:string|undefined,id:string,raw:unknown,meta:PlatformRequestMeta){
+ this.platformAuth.assertValidReauthHeader(header,actor,session);
+ const parsed=contractSchema.safeParse(raw);requireBilling(parsed.success,"Check offer, extension and reason");
+ const a=parsed.data;
+ return this.db.runTransaction(async()=>{
+ await this.db.lockFinance(id);
+ const org=await this.db.findOne("organizations",{id});
+ requireBilling(org&&!org.billingParent,"Choose the billing workspace");
+ const profile={...org.billingProfile};
+ if(a.promo===null)delete profile.promo;
+ else if(a.promo)profile.promo=a.promo;
+ if(a.extra)profile.extra={...profile.extra,...a.extra};
+ if(a.graceDays!==undefined)profile.graceDays=a.graceDays;
+ if(a.trialDays)requireBilling(!org.paidUntil,"A paid account cannot receive trial days");
+ const trialEndsAt=a.trialDays?new Date(Math.max(Date.now(),Date.parse(trialEnd(org)))+a.trialDays*day).toISOString():trialEnd(org);
+ await this.db.updateOne("organizations",{id},{trialEndsAt,billingProfile:profile});
+ await this.audit.recordPlatformEvent({actor,action:"PLATFORM_ORG_UPDATED",resourceType:"organization",resourceId:id,orgId:id,reason:a.reason,ip:meta.ip,userAgent:meta.userAgent,details:{...a,trialEndsAt}});
+ return {ok:true};
+ });
+ }
+
+  async runDunningSweep(actor: PlatformUser, meta: PlatformRequestMeta) {
+    const result = await this.billingService.runBillingDunningSweep({
+      id: actor.id,
+      email: actor.email,
+      role: actor.role,
+    });
+    await this.audit.recordPlatformEvent({
+      actor,
+      action: "PLATFORM_BILLING_DUNNING_RUN",
+      resourceType: "billing_dunning",
+      reason: "Triggered SaaS trial/grace/past-due reminder sweep",
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details: {
+        evaluated: result.evaluated,
+        sentCount: result.sentCount,
+        skippedDuplicateCount: result.skippedDuplicateCount,
+      },
+    });
+    return result;
+  }
+
+  async getInvoicePdfForAdmin(invoiceId: string) {
+    return this.billingService.buildInvoicePdfByIdForAdmin(invoiceId);
+  }
+
+  async getCreditNotePdfForAdmin(invoiceId: string) {
+    return this.billingService.buildCreditNotePdfByIdForAdmin(invoiceId);
+  }
+
+  async exportGstr1Register(
+    actor: PlatformUser,
+    opts: { month?: string; fy?: string; includeTest?: boolean },
+    meta: PlatformRequestMeta,
+  ) {
+    const result = await this.billingService.buildGstr1SalesRegisterCsv(opts);
+    await this.audit.recordPlatformEvent({
+      actor,
+      action: "PLATFORM_GSTR1_EXPORTED",
+      resourceType: "billing_gstr1",
+      reason: `Exported GSTR-1 sales register (${opts.month || opts.fy || "ALL"})`,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details: {
+        month: opts.month ?? null,
+        fy: opts.fy ?? null,
+        includeTest: Boolean(opts.includeTest),
+        rowCount: result.rowCount,
+      },
+    });
+    return result;
+  }
+
+  async recordOfflineInvoice(
+    actor: PlatformUser,
+    session: PlatformSession,
+    reauthHeader: string | undefined,
+    dto: schema.infer<typeof import("../billing/management").offlineInvoiceSchema>,
+    meta: PlatformRequestMeta,
+  ) {
+    this.platformAuth.assertValidReauthHeader(reauthHeader, actor, session);
+    const invoice = await this.billingService.recordOfflineSettlement(dto, actor.id);
+    await this.audit.recordPlatformEvent({
+      actor,
+      action: "PLATFORM_OFFLINE_INVOICE_RECORDED",
+      resourceType: "subscription_invoice",
+      resourceId: invoice.id,
+      orgId: invoice.organizationId,
+      reason: dto.reason,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details: {
+        invoiceNumber: invoice.invoiceNumber,
+        utrNumber: invoice.utrNumber,
+        plan: invoice.plan,
+        billingCycle: invoice.billingCycle,
+        totalAmountInr: invoice.totalAmountInr,
+        tdsDeductedInr: invoice.tdsDeductedInr ?? 0,
+      },
+    });
+    return { ok: true, invoice };
+  }
   async refundInvoice(
     actor: PlatformUser,
     session: PlatformSession,
     reauthHeader: string | undefined,
     invoiceId: string,
-    dto: PlatformReasonOnlyDto,
+    dto: schema.infer<typeof refundSchema>,
     meta: PlatformRequestMeta,
   ) {
     this.platformAuth.assertValidReauthHeader(reauthHeader, actor, session);
@@ -864,6 +986,9 @@ export class PlatformAdminService {
     const invoice = await this.db.findOne("subscriptionInvoices", { id: invoiceId });
     if (!invoice) {
       throw new NotFoundException("Subscription invoice not found.");
+    }
+    if (invoice.status === "REFUNDED" && invoice.refunds?.some(r => r.key === dto.requestId)) {
+      return {ok:true,invoice:await refund(this.db,invoice,actor.id,dto)};
     }
     if (invoice.status === "REFUNDED") {
       throw new BadRequestException("Invoice has already been refunded.");
@@ -874,22 +999,10 @@ export class PlatformAdminService {
       );
     }
 
-    const nowIso = new Date().toISOString();
-    const updated =
-      (await this.db.updateOne(
-        "subscriptionInvoices",
-        { id: invoice.id },
-        {
-          status: "REFUNDED",
-          refundedAt: nowIso,
-          refundReason: dto.reason,
-          refundedByPlatformUserId: actor.id,
-        },
-      )) ?? invoice;
-
+    const updated=await refund(this.db,invoice,actor.id,dto);
     await this.audit.recordPlatformEvent({
       actor,
-      action: "PLATFORM_INVOICE_REFUNDED",
+      action:updated.refunds?.at(-1)?.status==="processed"?"PLATFORM_INVOICE_REFUNDED":"PLATFORM_REFUND_REQUESTED",
       resourceType: "subscription_invoice",
       resourceId: invoice.id,
       orgId: invoice.organizationId,
