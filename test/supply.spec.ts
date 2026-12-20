@@ -327,14 +327,21 @@ describe("Plan 07 supply", () => {
     await op(pay);
     const money = async () =>
       (await read()).lines.find((x: any) => x.platform === "Minutes").financial;
+    const omsClosed = async () =>
+      (await get("operations/oms").expect(200)).body.orders
+        .find((o: { platform: string }) => o.platform === "Minutes")
+        .lifecycle.steps.find((s: { stage: string }) => s.stage === "CLOSURE").done;
     expect((await money()).invoiceOpen).toBe(5000);
+    expect(await omsClosed()).toBe(false);
     await op({ ...pay, utr: "UTR8", reference: "REF8", amount: "50" });
     expect((await money()).status).toBe("Cash matched");
+    expect(await omsClosed()).toBe(true);
     await db.updateOne("payoutRecords", { id: "pay7" }, { expectedNetInr: 130 });
     expect((await money()).status).not.toBe("Cash matched");
     await db.updateOne("payoutRecords", { id: "pay7" }, { expectedNetInr: 125 });
     revision = 5;
     await send("RETURN", nowDay + ",UTR7,REV7,Returned");
+    expect(await omsClosed()).toBe(false);
     expect((await money()).status).not.toBe("Cash matched");
     await send("BANK", nowDay + ",HDFC,UTR9,75,Minutes");
     await db.updateOne("payoutRecords", { id: "pay7" }, { internalSku: "OTHER" });

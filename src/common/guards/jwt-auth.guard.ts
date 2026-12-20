@@ -94,7 +94,7 @@ export class JwtAuthGuard implements CanActivate {
       (area === "workspace" && route === "switch") ||
       (area === "enterprise" && route === "account");
     const writes = !["GET", "HEAD"].includes(req.method);
-    const posting = area === "connectors" && route.includes("push-vouchers");
+    const posting = area === "connectors" && (route.includes("push-vouchers") || route.includes("marketplace"));
     if (posting && access && !access.approve)
       throw new ForbiddenException("Reviewer access required to post external journals.");
     if (

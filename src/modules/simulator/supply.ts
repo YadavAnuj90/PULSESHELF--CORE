@@ -1,3 +1,4 @@
+import { omsOrderKey, type MarketplaceRule,type OrderMetaRecord } from "./oms-enterprise";
 import { allocate } from "../profitability/margins";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -183,7 +184,7 @@ export type Data = Pick<
   | "reconciliations"
   | "payoutRecords"
   | "financeEvents"
-> & Partial<Pick<DatabaseSchema, "sorSnapshots">>;
+> & Partial<Pick<DatabaseSchema, "sorSnapshots">> & {oms?:{rules:MarketplaceRule[];meta:OrderMetaRecord[];created:string[]}};
 const day = 86400000;
 const days = (end: string, start: string) => (Date.parse(end) - Date.parse(start)) / day;
 const sum = (nums: number[]) => nums.reduce((a, b) => safe(a + b), 0);
@@ -326,7 +327,13 @@ export function change(
       prior = orders.get(key),
       linked = [...ships.values()].filter((s) => s.key === key);
     e.key = key;
+    const omsKey=omsOrderKey(po.platform,po.poNumber,po.internalSku);
+    const meta=d.oms?.meta.find(m=>m.key===omsKey);
+    check(!meta?.cancelled,"Order has been cancelled in OMS");
     if (input.kind === "reserve") {
+      const rule=d.oms?.rules.find(r=>r.platform===po.platform&&(r.updatedAt||d.oms?.created.includes(po.id)));
+      if(rule)check(linked.filter(s=>s.state!=="Cancelled").length<rule.maxSplitShipments,"Marketplace split limit reached");
+      if(meta?.appointment) check(input.appointment===new Date(Date.parse(meta.appointment.slotStart)+19800000).toISOString().slice(0,10),"Use the confirmed OMS appointment date (IST)");
       check(
         prior && !prior.withdrawn && !prior.rejected && prior.po.id === po.id,
         "Accept this PO version before reserving",
@@ -339,7 +346,8 @@ export function change(
         input.qty + sum(linked.map(occupied)) <= po.poQty,
         "Reservation exceeds remaining order",
       );
-      const minimum = threshold(po, d.rateCards, input.appointment);
+      const baseMinimum=threshold(po,d.rateCards,input.appointment);
+      const minimum=rule?Math.max(baseMinimum??0,rule.minShelfLifePct):baseMinimum;
       check(minimum != null, "Configure the marketplace shelf-life rule first");
       let left = input.qty;
       const picks: Picked[] = [];
@@ -404,13 +412,14 @@ export function change(
     e.delivery = s;
     e.key = s.key;
     const product = products.get(norm(s.po.internalSku));
+    const rule=d.oms?.rules.find(r=>r.platform===s.po.platform&&(r.updatedAt||d.oms?.created.includes(s.po.id)));
     function verify(scans: Of<"inspect">["scans"]) {
       check(
         product && scans.length === s!.picks.length,
         "Check SKU master and scan every picked lot",
       );
       const at = s!.appointment > now ? s!.appointment : now,
-        minimum = threshold(s!.po, d.rateCards, at);
+        minimum = threshold(s!.po, d.rateCards, at) ?? rule?.minShelfLifePct;
       for (const p of s!.picks) {
         const l = lots.get(p.lot),
           v = scans.find((x) => x.lot === p.lot);
@@ -419,7 +428,7 @@ export function change(
           "Wrong or recalled batch",
         );
         check(
-          minimum != null && l.expiryDate > at && remaining(l, at) >= Math.max(p.minimum, minimum),
+          minimum != null && l.expiryDate > at && remaining(l, at) >= Math.max(p.minimum, minimum, rule?.minShelfLifePct ?? 0),
           "Shelf-life gate failed",
         );
         check(eanValid(v.ean) && product.ean13Barcode === v.ean, "Invalid EAN or SKU mismatch");
@@ -434,7 +443,21 @@ export function change(
     if(input.kind==="pick"){
       check(s.state==="Reserved","Reserve before picking");s.state="Picked";
     }else if(input.kind==="pack"){
-      check(s.state==="Picked","Pick before packing");s.state="Packed";
+      check(s.state==="Picked","Pick before packing");
+      if(rule?.requireBarcodeQc){
+        const meta=d.oms?.meta.find(m=>m.key===omsOrderKey(s.po.platform,s.po.poNumber,s.po.internalSku));
+        for (const batch of new Set(s.picks.map((p) => norm(p.batch)))) {
+          const scanned = meta?.barcodeScans.filter(
+            (x) => x.asn === s.asn && x.matched && x.batchNumber === batch && x.ean === product?.ean13Barcode,
+          ) ?? [];
+          const required = s.picks.filter((p) => norm(p.batch) === batch);
+          check(
+            sum(scanned.map((x) => x.qty)) >= sum(required.map((p) => p.qty)),
+            "Verify allocated batch quantities in OMS before packing",
+          );
+        }
+      }
+      s.state="Packed";
     }else if (input.kind === "cancel") {
       check(inProgress(s), "Only pending dispatches can be cancelled");
       for (const p of s.picks) {
@@ -445,7 +468,7 @@ export function change(
       }
       s.state = "Cancelled";
     } else if (input.kind === "inspect") {
-      check(inProgress(s)&&s.state!=="Picked", "Pack picked goods before inspection and inspect before dispatch");
+      check(inProgress(s) && s.state !== "Picked" && (!rule || s.state !== "Reserved"), "Pack picked goods before inspection and inspect before dispatch");
       verify(input.scans);
       s.scans = input.scans;
       s.inspector = user.id;
@@ -588,7 +611,7 @@ export function revision(d: Data) {
   return createHash("sha256")
     .update(
       JSON.stringify([
-        d.supplyEvents.length,
+        d.supplyEvents.length, d.oms,
         ...[d.poRecords, d.inventoryBatches, d.grnRecords, d.rateCards, d.skus].map((a) =>
           [...a].sort((x, y) => x.id.localeCompare(y.id)),
         ),
@@ -639,7 +662,7 @@ export function report(d: Data, finance: boolean) {
       sum(advice.filter(e => e.payload.payoutId === p.id).map(e => e.payload.amount)) === paisa(p.netPaidInr)
     );
     const full = po.poQty > 0 && accepted === po.poQty;
-    const state = decision?.withdrawn?"Cancelled":decision?.rejected
+    const state = decision?.withdrawn||d.oms?.meta.some(m=>m.cancelled&&m.key===omsOrderKey(po.platform,po.poNumber,po.internalSku))?"Cancelled":decision?.rejected
       ? "Rejected"
       : !decision
         ? "Received"

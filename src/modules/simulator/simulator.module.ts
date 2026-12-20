@@ -1,3 +1,10 @@
+import { DemandReplenishmentController } from "./demand-replenishment.controller";
+import { OmsEnterpriseController } from "./oms-enterprise.controller";
+import { WmsAdvancedController } from "./wms-advanced.controller";
+import { StockoutAutomationController } from "./stockout-automation.controller";
+import {StoreController} from "./store.controller";
+import {PinController} from "./pin.controller";
+import {MarketplaceController} from "../connectors/marketplace.controller";
 import {ShippingController} from "./shipping.controller";
 import { OperationsController } from "./operations.controller";
 import { SupplyController } from "./supply.controller";
@@ -6,7 +13,7 @@ import { SimulatorController } from "./simulator.controller";
 import { SimulatorService } from "./simulator.service";
 
 @Module({
-  controllers: [SimulatorController, SupplyController, OperationsController,ShippingController],
+  controllers: [DemandReplenishmentController, OmsEnterpriseController, WmsAdvancedController, StockoutAutomationController, StoreController,PinController,MarketplaceController,SimulatorController, SupplyController, OperationsController,ShippingController],
   providers: [SimulatorService, SupplyController],
 })
 export class SimulatorModule {}

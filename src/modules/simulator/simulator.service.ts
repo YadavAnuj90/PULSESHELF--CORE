@@ -1,3 +1,5 @@
+import { storeKey, storeReport } from "./store-intelligence";
+import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
 import {capacity} from "../billing/policy";
 import {event,observation as observeStock} from "./operations";
 import {
@@ -816,9 +818,30 @@ export class SimulatorService {
       HEALTHY: 3,
     };
 
+    // Registered locations share one capacity and transfer allocation with the store dashboard.
+    const scope = { organizationId: orgId };
+    const history = await this.db.findMany("operationsEvents", scope, { sort: { sequence: 1 } });
+    const plan = history.some(e => e.payload.kind === "storeProfile")
+      ? storeReport(history, await this.db.findMany("marketplaceRuns", scope),
+          await this.db.findMany("pinCodeMonitors", { ...scope, enabled: true }),
+          rows, nowMs, org?.pinSchedule?.minutes)
+      : undefined;
+    const registered = new Map(plan?.stores.filter(s => s.profile).map(s => [s.id, s]));
+    const priorities = new Map(plan?.priorities.map(p => [p.id + "/" + p.sku, p]));
     const enriched = rows
-      .filter(r=>nowMs-Date.parse(r.lastSyncedAt)<=86400000)
-      .map((r) => {
+      .filter(r => {
+        const at = Date.parse(r.lastSyncedAt);
+        if (!(at <= nowMs && nowMs - at <= 86400000)) return false;
+        const site = registered.get(storeKey(r.platform, r.darkStoreCode));
+        if (!site) return true;
+        const line = site.lines.find(l => l.sku === r.internalSku.toUpperCase());
+        return site.profile?.active && line?.observed === at && line.available === r.onHandUnits;
+      })
+      .map((row) => {
+        const id = storeKey(row.platform, row.darkStoreCode);
+        const profile = registered.get(id)?.profile;
+        const proposal = priorities.get(id + "/" + row.internalSku.toUpperCase());
+        const r = profile ? { ...row, city: profile.city, safetyStockDays: profile.safetyDays } : row;
         const dohDays =
           r.dailyRunRate > 0 ? Number((r.onHandUnits / r.dailyRunRate).toFixed(1)) : 99;
         const stockStatus: "OOS" | "CRITICAL_LOW" | "HEALTHY" =
@@ -862,7 +885,7 @@ export class SimulatorService {
         const passingWarehouseQty = passingBatches.reduce((s, b) => s + b.qtyAvailable, 0);
         const recommendedBatch = passingBatches[0] ?? null;
 
-        const recommendedDispatchUnits =
+        const recommendedDispatchUnits = profile ? (proposal?.buy ?? 0) :
           replenishmentStatus === "OVERSTOCK_EXPIRY_RISK"
             ? 0
             : Math.max(0, Math.round(r.dailyRunRate * targetCoverDays - r.onHandUnits));
@@ -870,8 +893,11 @@ export class SimulatorService {
         const estimatedReplenishmentCostInr =
           canViewCogs && sku ? Math.round(recommendedDispatchUnits * sku.baseCogs) : null;
 
-        const actionRecommendation =
-          stockStatus === "OOS"
+        const actionRecommendation = profile
+          ? proposal
+            ? `Review Dark stores · ${proposal.allowed - proposal.buy} transfer, ${proposal.buy} warehouse, ${proposal.held} held`
+            : "No warehouse dispatch proposed · Review coverage and evidence in Dark stores"
+          : stockStatus === "OOS"
             ? `PAUSE ADS IMMEDIATELY · Dispatch ${recommendedDispatchUnits}u to ${r.darkStoreCode} (wasting ₹${adWasteBleedDailyInr}/day)`
             : replenishmentStatus === "STOCKOUT_RISK_48H"
               ? `URGENT 48H DISPATCH · Send ${recommendedDispatchUnits}u (${dohDays}d cover left)`
@@ -1037,7 +1063,7 @@ export class SimulatorService {
     ]);
 
     const csv = [header, ...body]
-      .map((line) => line.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(","))
+      .map(toSafeCsvRow)
       .join("\n");
 
     await this.audit.record({

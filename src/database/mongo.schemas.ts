@@ -865,6 +865,12 @@ const benchmarkEventSchema=new Schema({
 },{versionKey:false});
 benchmarkEventSchema.index({organizationId:1,sequence:1},{unique:true});
 export const BenchmarkEventModel=models.BenchmarkEvent||model("BenchmarkEvent",benchmarkEventSchema);
+const marketplaceRunSchema = new Schema({
+  id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},
+  source:String,platform:String,createdAt:String,actor:String,payload:Schema.Types.Mixed
+},{versionKey:false});
+marketplaceRunSchema.index({organizationId:1,createdAt:-1});
+export const MarketplaceRunModel=models.MarketplaceRun||model("MarketplaceRun",marketplaceRunSchema);
 const commerceEventSchema=new Schema({
  id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},sequence:{type:Number,required:true},
  createdAt:String,actor:String,payload:Schema.Types.Mixed

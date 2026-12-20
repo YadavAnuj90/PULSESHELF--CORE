@@ -1,3 +1,4 @@
+import { reconstructOmsState } from "./oms-enterprise";
 import { planning, scenario } from "./planning";
 import { Body, Query, Controller, Get, Post, UseGuards, ConflictException } from "@nestjs/common";
 import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
@@ -34,7 +35,10 @@ export class SupplyController {
   }
   async load(organizationId:string){
     const f={organizationId};
+    const oms=await this.db.findMany("operationsEvents",f,{sort:{sequence:1}});
+    const state=reconstructOmsState(oms);
     const d: Data = {
+      oms: {rules:state.rules,meta:[...state.meta.values()],created:oms.flatMap(e=>e.payload.kind==="omsOrderCreated"?[e.payload.poId]:[])},
       supplyEvents: await this.db.findMany("supplyEvents", f, { sort: { sequence: 1 } }),
       inventoryBatches: await this.db.findMany("inventoryBatches", f),
       sorSnapshots: await this.db.findMany("sorSnapshots", f),

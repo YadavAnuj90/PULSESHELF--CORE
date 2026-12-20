@@ -143,6 +143,12 @@ export const command = z.discriminatedUnion("kind", [
 type Command = z.infer<typeof command>;
 export type OrderPosting = Extract<Command, { kind: "invoice" | "settle" }>;
 type Payload =
+  | import("./demand-replenishment").DemandReplenishmentEvent
+  | import("./oms-enterprise").OmsEnterpriseEvent
+  | import("./wms-advanced").WmsAdvancedEvent
+  | import("./stockout-automation").StockoutAutomationEvent
+  | import("./store-intelligence").StoreChange
+  | import("./pin-intelligence").PinChange
   | import("./shipping.controller").CarrierUpdate
   | { kind: "posting"; ids: string[] }
   | Exclude<Command, { csv: string } | OrderPosting>
@@ -204,7 +210,7 @@ function rows(csv: string, header: string) {
     return r.map((v) => v.trim());
   });
 }
-export function intake(csv: string, d: Data, user: User, batchId: string, incremental = false) {
+export function intake(csv: string, d: Pick<Data,"skus"|"poRecords">, user: User, batchId: string, incremental = false) {
   const key = (p: string, o: string, s: string) => JSON.stringify([p, norm(o), norm(s)]);
   const seen = new Set<string>();
   const catalogue = new Map(d.skus.map((s) => [norm(s.internalSku), s]));

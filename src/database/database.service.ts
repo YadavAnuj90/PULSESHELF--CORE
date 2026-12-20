@@ -1,4 +1,4 @@
-import {OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel} from "./mongo.schemas"
+import {MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel} from "./mongo.schemas"
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
@@ -99,7 +99,7 @@ const EMPTY_DB: DatabaseSchema = {
   statutoryFilings: [],
   erpConnections: [],
   aiDecisions: [],
-  financialChecks:[],tickets:[],platformEvents:[],benchmarkEvents:[],commerceEvents:[],revenueEvents:[],successEvents:[],actionEvents: [],
+  financialChecks:[],tickets:[],platformEvents:[],benchmarkEvents:[],marketplaceRuns:[],commerceEvents:[],revenueEvents:[],successEvents:[],actionEvents: [],
   marketEvents: [],
   operationsEvents: [],
   supplyEvents: [],
@@ -149,7 +149,7 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   statutoryFilings: StatutoryFilingModel,
   erpConnections: ErpConnectionModel,
   aiDecisions: AiDecisionModel,
-  financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
+  financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,marketplaceRuns:MarketplaceRunModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
   marketEvents: MarketEventModel,
   operationsEvents: OperationsEventModel,
   supplyEvents: SupplyEventModel,
@@ -349,7 +349,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       adExecutionLogs: parsed.adExecutionLogs ?? [],
       statutoryFilings: parsed.statutoryFilings ?? [],
       erpConnections: parsed.erpConnections ?? [],
-      financialChecks:parsed.financialChecks??[],tickets:parsed.tickets??[],platformEvents:parsed.platformEvents??[],benchmarkEvents:parsed.benchmarkEvents??[],commerceEvents:parsed.commerceEvents??[],revenueEvents:parsed.revenueEvents??[],successEvents:parsed.successEvents??[],actionEvents: parsed.actionEvents ?? [],
+      financialChecks:parsed.financialChecks??[],tickets:parsed.tickets??[],platformEvents:parsed.platformEvents??[],benchmarkEvents:parsed.benchmarkEvents??[],marketplaceRuns:parsed.marketplaceRuns??[],commerceEvents:parsed.commerceEvents??[],revenueEvents:parsed.revenueEvents??[],successEvents:parsed.successEvents??[],actionEvents: parsed.actionEvents ?? [],
       marketEvents: parsed.marketEvents ?? [],
       operationsEvents: parsed.operationsEvents ?? [],
       supplyEvents: parsed.supplyEvents ?? [],

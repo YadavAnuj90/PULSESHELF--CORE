@@ -16,7 +16,11 @@ export function sheetConfig(org: string) {
     return undefined;
   }
 }
-export async function readOrders(org: string) {
+export async function readOrders(
+  org: string,
+  tab: "Orders" | import("../../database/database.types").QCommPlatform = "Orders",
+) {
+  const width = tab === "Orders" ? 7 : 17;
   const c = sheetConfig(org);
   if (!c) throw new ServiceUnavailableException("Configure a workspace Sheets grant first");
   try {
@@ -36,7 +40,12 @@ export async function readOrders(org: string) {
     const r = await fetch(
       "https://sheets.googleapis.com/v4/spreadsheets/" +
         c.sheetId +
-        "/values/Orders!A1:G502?valueRenderOption=UNFORMATTED_VALUE",
+        "/values/" +
+        tab +
+        "!A1:" +
+        (width === 7 ? "G" : "Q") +
+        "502?valueRenderOption=" +
+        (width === 7 ? "UNFORMATTED_VALUE" : "FORMATTED_VALUE"),
       {
         headers: { Authorization: "Bearer " + access_token },
         redirect: "error",
@@ -47,15 +56,24 @@ export async function readOrders(org: string) {
     const { values } = z
       .object({
         values: z
-          .array(z.array(z.union([z.string().max(200), z.number().finite()])).length(7))
+          .array(
+            z
+              .array(z.union([z.string().max(200), z.number().finite()]))
+              .min(width === 7 ? 7 : 1)
+              .max(width),
+          )
           .min(2)
           .max(501),
       })
       .parse(await r.json());
-    return Papa.unparse(values);
+    return Papa.unparse(values.map((row) => [...row, ...Array(width - row.length).fill("")]));
   } catch {
     throw new ServiceUnavailableException(
-      "Check the Sheets grant and Orders tab. Use 1–500 contiguous rows and all seven columns.",
+      "Check the Sheets grant and " +
+        tab +
+        " tab. Use 1-500 contiguous rows and all " +
+        width +
+        " columns.",
     );
   }
 }

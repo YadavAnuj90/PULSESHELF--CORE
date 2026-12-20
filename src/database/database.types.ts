@@ -1054,6 +1054,7 @@ export interface DatabaseSchema {
   financialChecks:import("../modules/auth/assurance.service").CheckRun[];
   platformEvents: import("../modules/auth/platform").PlatformEvent[];
   benchmarkEvents: import("../modules/profitability/benchmarks").BenchmarkEvent[];
+  marketplaceRuns: import("../modules/connectors/marketplace").FeedRun[];
   commerceEvents: import("../modules/connectors/commerce").CommerceEvent[];
   revenueEvents: import("../modules/reconciliation/revenue.controller").RevenueEvent[];
   successEvents: import("../modules/billing/success.controller").SuccessEvent[];
