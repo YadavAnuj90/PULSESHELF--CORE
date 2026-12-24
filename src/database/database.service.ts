@@ -1,4 +1,4 @@
-import {MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel} from "./mongo.schemas"
+import {MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel,GrowthKeywordModel,GrowthRankObservationModel,GrowthPriceObservationModel,GrowthAdUploadModel,GrowthAdRecordModel,GrowthAdActionModel,GrowthManagedAdsConfigModel} from "./mongo.schemas"
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
@@ -122,6 +122,13 @@ const EMPTY_DB: DatabaseSchema = {
   platformInvites: [],
   platformSessions: [],
   platformMfaChallenges: [],
+  growthKeywords: [],
+  growthRankObservations: [],
+  growthPriceObservations: [],
+  growthAdUploads: [],
+  growthAdRecords: [],
+  growthAdActions: [],
+  growthManagedAdsConfigs: [],
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -149,6 +156,13 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   statutoryFilings: StatutoryFilingModel,
   erpConnections: ErpConnectionModel,
   aiDecisions: AiDecisionModel,
+  growthKeywords: GrowthKeywordModel,
+  growthRankObservations: GrowthRankObservationModel,
+  growthPriceObservations: GrowthPriceObservationModel,
+  growthAdUploads: GrowthAdUploadModel,
+  growthAdRecords: GrowthAdRecordModel,
+  growthAdActions: GrowthAdActionModel,
+  growthManagedAdsConfigs: GrowthManagedAdsConfigModel,
   financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,marketplaceRuns:MarketplaceRunModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
   marketEvents: MarketEventModel,
   operationsEvents: OperationsEventModel,
@@ -373,6 +387,13 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       platformInvites: parsed.platformInvites ?? [],
       platformSessions: parsed.platformSessions ?? [],
       platformMfaChallenges: parsed.platformMfaChallenges ?? [],
+      growthKeywords: parsed.growthKeywords ?? [],
+      growthRankObservations: parsed.growthRankObservations ?? [],
+      growthPriceObservations: parsed.growthPriceObservations ?? [],
+      growthAdUploads: parsed.growthAdUploads ?? [],
+      growthAdRecords: parsed.growthAdRecords ?? [],
+      growthAdActions: parsed.growthAdActions ?? [],
+      growthManagedAdsConfigs: parsed.growthManagedAdsConfigs ?? [],
     };
   }
 

@@ -8,8 +8,8 @@ import request from "supertest";
 const root = mkdtempSync(join(tmpdir(), "ps-plan43-"));
 Object.assign(process.env, {
   INBOUND_WEBHOOK_SECRET: "ps-plan43-test-key",
-  DB_DRIVER: "json",
-  MONGODB_URI: "",
+  DB_DRIVER: process.env.PS_TEST_REPLICA ? "mongodb" : "json",
+  MONGODB_URI: process.env.PS_TEST_REPLICA || "",
   DATA_FILE: join(root, "db.json"),
   LOCAL_STORAGE_DIR: join(root, "files"),
   QUEUE_DRIVER: "memory",
@@ -20,6 +20,7 @@ Object.assign(process.env, {
 import { AppModule } from "../src/app.module";
 import { configureApp } from "../src/app.setup";
 import { DatabaseService } from "../src/database/database.service";
+import { EmailService } from "../src/modules/email/email.service";
 import { today } from "../src/modules/tax/finance";
 
 describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
@@ -46,6 +47,7 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
     configureApp(app, { authRateLimitMax: 200, globalRateLimitMax: 2000 });
     await app.init();
     db = app.get(DatabaseService);
+    expect(db.driverInfo.activeDriver).toBe(process.env.PS_TEST_REPLICA ? "mongodb" : "json");
 
     const signup = await request(app.getHttpServer())
       .post("/api/auth/signup")
@@ -122,7 +124,17 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
       authorId: signup.body.user.id,
       createdAt: nowIso,
       payload: {
-        input: { kind: "plan", sku: "MATURE-1", supplier: "RoastMill", lead: 5, season: 1, festival: 1.2, promotion: 1, until: dateOffset(10), evidence: "plan" },
+        input: {
+          kind: "plan",
+          sku: "MATURE-1",
+          supplier: "RoastMill",
+          lead: 5,
+          season: 1,
+          festival: 1.2,
+          promotion: 1,
+          until: dateOffset(10),
+          evidence: "plan",
+        },
         changes: [],
       },
     });
@@ -222,7 +234,7 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
     const after = await req("get", base, founderAuth).expect(200);
     expect(after.body.modelVersions.length).toBeGreaterThanOrEqual(1);
     const newSku = after.body.rows.find((r: { sku: string }) => r.sku === "NEW-SKU");
-    if (newSku) expect(newSku.modelUsed).toBe("HUMAN_OVERRIDE");
+    expect(newSku.modelUsed).toBe("HUMAN_OVERRIDE");
 
     await req("delete", `${base}/overrides/NEW-SKU`, founderAuth).expect(200);
   });
@@ -252,7 +264,9 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
     const nRes = await req("post", `${base}/proposals/${id}/notify-supplier`, caAuth, {
       supplierEmail: "orders@roastmill.in",
     }).expect(201);
-    expect(nRes.body.proposal.status).toBe("SUPPLIER_NOTIFIED");
+    expect(nRes.body.proposal.status).toBe("APPROVED");
+    expect(nRes.body.proposal.supplierNotificationStatus).toBe("SIMULATED");
+    expect(nRes.body.ok).toBe(false);
 
     // Dispatch tracking
     const dRes = await req("post", `${base}/proposals/${id}/dispatch`, opsAuth, {
@@ -268,15 +282,29 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
       receivedQty: 175,
       grnRef: "GRN-441",
       batchNumber: "RM-B01",
+      warehouse: "NORTH",
+      manufacturedDate: dateOffset(-10),
+      expiryDate: dateOffset(150),
+      closeShort: true,
+      shortReason: "Supplier confirmed final shortage",
     }).expect(201);
     expect(vRes.body.proposal.status).toBe("VERIFIED_RESTOCKED");
     expect(vRes.body.proposal.restock.varianceQty).toBe(-5);
+    expect(vRes.body.proposal.estimatedSpendPaisa).toBeNull();
+    expect(
+      (await db.findOne("inventoryBatches", { organizationId: orgId, batchNumber: "RM-B01" }))?.qtyAvailable,
+    ).toBe(175);
 
     // RBAC & Tenant isolation
     const opsSnap = await req("get", base, opsAuth).expect(200);
+    expect(opsSnap.body.config).toBeNull();
     expect(opsSnap.body.summary.workingCapitalBudgetInr).toBeNull();
     expect(opsSnap.body.summary.totalEstimatedSpendInr).toBeNull();
-    await req("post", `${base}/config`, opsAuth, { orderingCostInr: 100, carryingRatePct: 10, workingCapitalBudgetInr: 1000 }).expect(403);
+    await req("post", `${base}/config`, opsAuth, {
+      orderingCostInr: 100,
+      carryingRatePct: 10,
+      workingCapitalBudgetInr: 1000,
+    }).expect(403);
     await req("get", base, agencyAuth).expect(403);
     expect((await req("get", base, otherAuth).expect(200)).body.rows).toHaveLength(0);
 
@@ -285,5 +313,235 @@ describe("PLAN 43 — Predictive Demand & Automated Replenishment", () => {
       const csv = await req("get", `${base}/export?type=${t}`, founderAuth).expect(200);
       expect(csv.headers["content-type"]).toContain("text/csv");
     }
+  });
+
+  const snap = async (query = "") => (await req("get", base + query, founderAuth).expect(200)).body;
+  const post = (path: string, body: object, status = 201, auth = founderAuth) =>
+    req("post", base + path, auth, body).expect(status);
+  const settings = {
+    orderingCostInr: 1000,
+    carryingRatePct: 20,
+    workingCapitalBudgetInr: 50000,
+    serviceLevelZ: 1.65,
+    driftThresholdPct: 25,
+  };
+  const sku = "MATURE-1";
+  const proposal = { sku, supplier: "RoastMill", recommendedQty: 20 };
+  const row = async (query = "") => (await snap(query)).rows.find((x: { sku: string }) => x.sku === sku);
+
+  it("43.1 changes forecasts, safety stock and exports together and rejects invalid scenarios", async () => {
+    for (const query of ["?horizon=oops", "?horizon=0", "?demand=-1", "?delay=91", "/export?horizon=100"]) {
+      await req("get", base + query, founderAuth).expect(400);
+    }
+    const regular = await row();
+    expect(regular.freeStock).toBe(175);
+    const zero = await row("?demand=0");
+    expect(zero).toMatchObject({
+      recommendedQty: 0,
+      forecastMean: 0,
+      reorderPoint: 0,
+      safetyStock: 0,
+      eoqQty: 0,
+    });
+    const scenario = await row("?horizon=30&delay=3&demand=125");
+    expect(scenario.forecastMean).toBeGreaterThan(regular.forecastMean);
+    expect(scenario.leadDays).toBe(8);
+    const csv = (
+      await req("get", base + "/export?type=forecasts&horizon=30&delay=3&demand=125", founderAuth).expect(200)
+    ).text;
+    expect(csv).toContain(`"MATURE-1","${scenario.modelUsed}","NO","${scenario.forecastMean}"`);
+    await post("/config", { ...settings, driftThresholdPct: 200, serviceLevelZ: 3 });
+    const changed = await row();
+    expect(changed.driftStatus).toBe("STABLE");
+    expect(changed.safetyStock).toBeGreaterThan(regular.safetyStock);
+    const override = {
+      sku,
+      overrideDailyRate: 0,
+      reason: "Pause production",
+      expiresOn: dateOffset(30),
+      horizonDays: 30,
+    };
+    await post("/overrides", { ...override, expiresOn: dateOffset(-2) }, 400);
+    await post("/overrides", { ...override, sku: "UNKNOWN" }, 400);
+    await post("/overrides", override);
+    expect(await row()).toMatchObject({
+      recommendedQty: 0,
+      forecastMean: 0,
+      confidencePct: null,
+      modelUsed: "HUMAN_OVERRIDE",
+    });
+    await post("/overrides", { ...override, horizonDays: 2, overrideDailyRate: 5 });
+    expect((await row("?horizon=2")).forecastMean).toBe(10);
+    expect((await row("?horizon=7")).forecastMean).toBeGreaterThan(10);
+    await req("delete", base + "/overrides/" + sku, caAuth).expect(200);
+    await post("/config", settings);
+  });
+
+  it("43.2 enforces funded packs, zero budgets, stale approvals and atomic batch proposals", async () => {
+    await post("/config", { ...settings, workingCapitalBudgetInr: 0 });
+    expect((await row()).capitalConstrainedQty).toBe(0);
+    await post("/proposals", proposal, 400);
+    await post("/config", settings);
+    const plan = await snap();
+    expect(plan.summary.totalEstimatedSpendInr).toBe(plan.summary.totalCapitalConstrainedUnits * 250);
+    expect(plan.summary.totalEstimatedSpendInr).toBeLessThanOrEqual(50000);
+    await post("/proposals", { ...proposal, recommendedQty: 21 }, 400);
+    await post("/proposals", { ...proposal, recommendedQty: 210 }, 400);
+    await post("/proposals", { ...proposal, scenario: { demand: 0 } }, 400);
+    await post("/proposals/batch", { items: [proposal, proposal], scenario: {} }, 400);
+    expect((await snap()).summary.pendingProposals).toBe(0);
+    const batch = await post("/proposals/batch", { items: [proposal], scenario: {} }, 201, opsAuth);
+    const p = batch.body.proposals[0];
+    expect(p.unitCostInr).toBeNull();
+    expect(p.estimatedSpendPaisa).toBeNull();
+    expect((await snap()).summary.committedInr).toBe(5000);
+    expect((await row()).recommendedQty).toBe(0);
+    await post("/config", { ...settings, workingCapitalBudgetInr: 100 });
+    await post(
+      "/proposals/" + p.id + "/decision",
+      { decision: "APPROVED", note: "Check budget" },
+      400,
+      caAuth,
+    );
+    await post(
+      "/proposals/" + p.id + "/decision",
+      { decision: "REJECTED", note: "Budget decreased" },
+      201,
+      caAuth,
+    );
+    expect((await snap()).summary.committedInr).toBe(0);
+    await post("/config", settings);
+  });
+
+  it("43.3 serializes competing requests, masks costs and records only successful supplier delivery", async () => {
+    const results = await Promise.all([1, 2].map(() => req("post", base + "/proposals", opsAuth, proposal)));
+    expect(results.map((r) => r.status).sort()).toEqual([201, 400]);
+    const p = results.find((r) => r.status === 201)!.body.proposal;
+    const path = "/proposals/" + p.id;
+    const version = (await req("get", "/api/operations", founderAuth)).body.version;
+    await req("post", "/api/operations", founderAuth, {
+      version,
+      action: {
+        kind: "requisition",
+        sku,
+        warehouse: "NORTH",
+        supplier: "RoastMill",
+        qty: 10,
+        rate: "25",
+        due: today(),
+        evidence: "DUP43",
+      },
+    }).expect(400);
+    await post(path + "/decision", { decision: "APPROVED", note: "Budget checked" }, 201, caAuth);
+    const delivery = jest
+      .spyOn(app.get(EmailService), "sendTransactional")
+      .mockResolvedValueOnce({ driver: "resend", delivered: false, error: "Test rejection" })
+      .mockResolvedValue({ driver: "resend", delivered: true, messageId: "local-mock" });
+    try {
+      const recipient = { supplierEmail: "mock@example.invalid" };
+      const failed = await post(path + "/notify-supplier", recipient);
+      expect(failed.body.ok).toBe(false);
+      expect(failed.body.proposal).toMatchObject({
+        status: "APPROVED",
+        supplierNotificationStatus: "FAILED",
+      });
+      expect(failed.body.proposal.supplierNotifiedAt).toBeUndefined();
+      const sent = await post(path + "/notify-supplier", recipient);
+      expect(sent.body.proposal.status).toBe("SUPPLIER_NOTIFIED");
+      await post(path + "/notify-supplier", recipient, 400);
+      expect(delivery).toHaveBeenCalledTimes(2);
+      expect(delivery.mock.calls[0][0].idempotencyKey).toBe(delivery.mock.calls[1][0].idempotencyKey);
+    } finally {
+      delivery.mockRestore();
+    }
+    await post(
+      path + "/dispatch",
+      { carrier: "Courier", trackingRef: "TRK", dispatchedQty: 21, etaDate: dateOffset(1) },
+      400,
+      opsAuth,
+    );
+    await post(
+      path + "/dispatch",
+      { carrier: "Courier", trackingRef: "TRK", dispatchedQty: 20, etaDate: dateOffset(1) },
+      201,
+      opsAuth,
+    );
+    const receipt = {
+      warehouse: "NORTH",
+      receivedQty: 10,
+      grnRef: "GRN-442",
+      batchNumber: "PART1",
+      manufacturedDate: dateOffset(-4),
+      expiryDate: dateOffset(155),
+    };
+    await post(path + "/verify-restock", { ...receipt, receivedQty: 21 }, 400, opsAuth);
+    const first = await post(path + "/verify-restock", receipt, 201, opsAuth);
+    expect(first.body.proposal.status).toBe("DISPATCHED");
+    await post(path + "/verify-restock", { ...receipt, batchNumber: "PART2" }, 400, opsAuth);
+    expect(await db.count("inventoryBatches", { organizationId: orgId, batchNumber: "PART2" })).toBe(0);
+    const last = await post(
+      path + "/verify-restock",
+      { ...receipt, batchNumber: "PART2", grnRef: "GRN-443" },
+      201,
+      opsAuth,
+    );
+    expect(last.body.proposal.restock).toMatchObject({ receivedQty: 20, varianceQty: 0 });
+    expect(last.body.proposal.receipts).toHaveLength(2);
+    expect((await row()).freeStock).toBe(195);
+    await post(path + "/verify-restock", receipt, 400, opsAuth);
+    expect((await snap()).summary.committedInr).toBe(0);
+  });
+  it("43.4 retains model versions and treats stale PIN availability as unknown", async () => {
+    await db.updateOne(
+      "pinCodeMonitors",
+      { organizationId: orgId, id: "pm_43" },
+      { lastCheckedAt: dateOffset(-3) + "T00:00:00Z" },
+    );
+    const version = await post("/evaluate-models?horizon=7", {});
+    expect(version.body.version).toMatch(/^v2[.]/);
+    const data = await snap();
+    expect(data.modelVersions[0].horizon).toBe(7);
+    expect(data.pinDemand[0]).toMatchObject({ need: null, onHand: null });
+    const p = await post("/proposals", proposal);
+    const path = "/proposals/" + p.body.proposal.id;
+    await post(path + "/decision", { decision: "APPROVED", note: "Valid order" }, 201, caAuth);
+    await post(path + "/cancel", { note: "Approved supplier unavailable" }, 201, caAuth);
+    expect((await snap()).summary.committedInr).toBe(0);
+  });
+
+  it("shares commitments with Orders and excludes stale demand from procurement", async () => {
+    const version = (await req("get", "/api/operations", founderAuth)).body.version;
+    const manual = {
+      kind: "requisition",
+      sku,
+      warehouse: "NORTH",
+      supplier: "RoastMill",
+      qty: 10,
+      rate: "25.01",
+      due: today(),
+      evidence: "PUR43",
+    };
+    await req("post", "/api/operations", founderAuth, { version, action: { ...manual, qty: 3000 } }).expect(
+      400,
+    );
+    await req("post", "/api/operations", founderAuth, { version, action: manual }).expect(201);
+    expect((await snap()).summary.committedInr).toBe(250.1);
+    expect((await row()).recommendedQty).toBe(0);
+    await post("/proposals", proposal, 400);
+    const sequence = await db.count("supplyEvents", { organizationId: orgId });
+    await db.insertOne("supplyEvents", {
+      id: "old-demand",
+      organizationId: orgId,
+      sequence: sequence + 1,
+      actor: "founder43@pulseshelf.in",
+      authorId: "founder",
+      createdAt: new Date().toISOString(),
+      payload: {
+        input: { kind: "demand", sku: "NEW-SKU", date: dateOffset(-15), qty: 400, evidence: "Old launch" },
+        changes: [],
+      },
+    });
+    const cold = (await snap()).rows.find((r: { sku: string }) => r.sku === "NEW-SKU");
+    expect(cold).toMatchObject({ hasDemand: false, recommendedQty: 0, confidencePct: null });
   });
 });

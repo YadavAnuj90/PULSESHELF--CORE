@@ -37,8 +37,15 @@ export class SupplyController {
     const f={organizationId};
     const oms=await this.db.findMany("operationsEvents",f,{sort:{sequence:1}});
     const state=reconstructOmsState(oms);
+    const holds=new Set<string>();
+    for(const {payload} of oms){
+      if(payload.kind!=="wmsRecall")continue;
+      const key=JSON.stringify([payload.recall.sku,payload.recall.batchNumber]);
+      if(payload.recall.active)holds.add(key);
+      else holds.delete(key);
+    }
     const d: Data = {
-      oms: {rules:state.rules,meta:[...state.meta.values()],created:oms.flatMap(e=>e.payload.kind==="omsOrderCreated"?[e.payload.poId]:[])},
+      oms: {wmsHolds:[...holds],rules:state.rules,meta:[...state.meta.values()],created:oms.flatMap(e=>e.payload.kind==="omsOrderCreated"?[e.payload.poId]:[])},
       supplyEvents: await this.db.findMany("supplyEvents", f, { sort: { sequence: 1 } }),
       inventoryBatches: await this.db.findMany("inventoryBatches", f),
       sorSnapshots: await this.db.findMany("sorSnapshots", f),

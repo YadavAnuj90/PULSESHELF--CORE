@@ -184,7 +184,7 @@ export type Data = Pick<
   | "reconciliations"
   | "payoutRecords"
   | "financeEvents"
-> & Partial<Pick<DatabaseSchema, "sorSnapshots">> & {oms?:{rules:MarketplaceRule[];meta:OrderMetaRecord[];created:string[]}};
+> & Partial<Pick<DatabaseSchema, "sorSnapshots">> & {oms?:{wmsHolds?:string[];rules:MarketplaceRule[];meta:OrderMetaRecord[];created:string[]}};
 const day = 86400000;
 const days = (end: string, start: string) => (Date.parse(end) - Date.parse(start)) / day;
 const sum = (nums: number[]) => nums.reduce((a, b) => safe(a + b), 0);
@@ -263,6 +263,10 @@ export function project(d: Data) {
       series.set(a.date, a.qty);
       history.set(a.sku, series);
     }
+  }
+  for (const l of lots.values()) {
+    if(d.oms?.wmsHolds?.includes(JSON.stringify([norm(l.internalSku),norm(l.batchNumber)])) && !recalls.has(l.id))
+      recalls.set(l.id,"WMS hold");
   }
   const products = new Map(d.skus.map((s) => [norm(s.internalSku), s]));
   const imports = new Map<string, PO[]>();
@@ -440,6 +444,8 @@ export function change(
         );
       }
     }
+    if(input.kind==="pick"||input.kind==="pack")
+      check(!s.picks.some(p=>recalls.has(p.lot)),"Shipment contains a recalled lot.");
     if(input.kind==="pick"){
       check(s.state==="Reserved","Reserve before picking");s.state="Picked";
     }else if(input.kind==="pack"){
@@ -463,7 +469,7 @@ export function change(
       for (const p of s.picks) {
         const b = bin(p.lot, p.warehouse);
         b.held -= p.qty;
-        if (recalls.has(p.lot)) b.quarantine += p.qty;
+        if (recalls.has(p.lot) && recalls.get(p.lot)!=="WMS hold") b.quarantine += p.qty;
         else b.free += p.qty;
       }
       s.state = "Cancelled";

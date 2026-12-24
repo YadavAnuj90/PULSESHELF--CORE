@@ -35,6 +35,7 @@ import { postOrder, orderBooks, billingOptions } from "./order-books";
 import { forecast, localDemand, returns } from "./fulfilment";
 import { reconcile } from "../connectors/commerce";
 import { SimulatorService } from "./simulator.service";
+import { outstandingOrders } from "./demand-replenishment";
 import { SupplyController } from "./supply.controller";
 import { report, revision, project } from "./supply";
 import {
@@ -510,6 +511,12 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
           );
         }
         if (a.kind === "requisition") {
+          const open=outstandingOrders(history);
+          check(!open.proposals.some(p=>p.sku===a.sku),"Review the existing replenishment proposal for this SKU.");
+          if(open.state.config.updatedAt){
+            check(safe(open.committed+safe(a.qty*paisa(a.rate)))<=paisa(open.state.config.workingCapitalBudgetInr),
+              "Purchase would exceed the configured replenishment budget.");
+          }
           check(
             products.has(a.sku) && a.due >= today() && paisa(a.rate) > 0,
             "Check SKU, price and delivery date",

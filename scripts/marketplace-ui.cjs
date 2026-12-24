@@ -72,7 +72,7 @@ const { NestFactory } = req("@nestjs/core");
       page.setDefaultTimeout(16000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
-      await page.addInitScript((t) => localStorage.setItem("ps_token", t), founder);
+      await page.addInitScript((t) => localStorage.setItem("ps_token", sessionStorage.getItem("qa-role-token")||t), founder);
       await page.route("**/*", async (route) => {
         const u = new URL(route.request().url());
         if (u.origin !== base) return route.abort();
@@ -100,6 +100,206 @@ const { NestFactory } = req("@nestjs/core");
           createdAt: at,
           updatedAt: at,
         });
+        if(process.argv.includes("--growth")){
+          await require("./growth-ui.cjs")({page,base,post,founder,password,errors});
+          return;
+        }
+        if(process.argv.includes("--replenishment")){
+          const day=n=>new Date(Date.now()+19800000+86400000*n).toISOString().slice(0,10);
+          const press=name=>page.getByRole("button",{name,exact:true}).first().click();
+          const fill=(name,value)=>page.getByLabel(name,{exact:true}).first().fill(value);
+          const wait=text=>page.getByText(text,{exact:true}).first().waitFor();
+          const rolePage=async(role)=>{
+            const {invite}=await post("team/invite",{role,email:role+"43@example.com"},founder);
+            const {token}=await post("team/accept",{token:invite.token,name:"QA "+role,password});
+            assert(token);
+            await page.evaluate(t=>sessionStorage.setItem("qa-role-token",t),token);
+            await page.reload({waitUntil:"domcontentloaded"});
+            await wait("OATS");
+          };
+          for(let i=1;i<=22;i++){
+            const input=i===22?{kind:"plan",sku:"OATS",supplier:"Oats Mill",lead:3,season:1,festival:1,promotion:1,until:day(30),evidence:"plan"}:
+              {kind:"demand",sku:"OATS",date:day(-i),qty:10,evidence:"observed"};
+            await db.insertOne("supplyEvents",{organizationId:activeOrganization.id,id:"qa43-"+i,sequence:i,actor:"owner@example.com",authorId:"qa",createdAt:at,payload:{input,changes:[]}});
+          }
+          await page.goto(base+"/replenishment",{waitUntil:"domcontentloaded"});
+          await wait("140u");
+          await fill("Demand %","150");
+          await press("Apply scenario");
+          await wait("210u");
+          const [report]=await Promise.all([page.waitForEvent("download"),press("Forecasts CSV")]);
+          assert(fs.readFileSync(await report.path(),"utf8").includes('"210"'));
+          await press("Run Backtest");
+          await wait("Model backtest snapshot saved.");
+          await press("Settings & overrides");
+          await page.getByPlaceholder("Override daily units").fill("12");
+          await fill("Override expiry",day(30));
+          await page.getByPlaceholder(/Reason/).fill("Pilot campaign");
+          await press("Apply override");
+          await wait("Human override applied.");
+          await press("Remove override");
+          await wait("Override removed.");
+          await page.setViewportSize({width:390,height:844});
+          for(const tab of ["Demand forecast","EOQ & capital plan",/^PO approvals/,/^Backtest \(/,"Settings & overrides"]){
+            await press(tab);
+            assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Mobile overflow "+tab);
+          }
+          await press("EOQ & capital plan");
+          await press("Review PO");
+          await fill("Order units","20");
+          await press("Submit PO proposal");
+          await wait("PENDING APPROVAL");
+          assert.equal(await page.getByRole("button",{name:"Approve",exact:true}).count(),0);
+          await rolePage("ca");
+          await press(/^PO approvals/);
+          await page.getByPlaceholder("Decision note").fill("Approved for replenishment");
+          await press("Approve");
+          await wait("APPROVED");
+          await page.getByPlaceholder("Supplier email",{exact:true}).fill("example@example.invalid");
+          page.once("dialog",d=>d.accept());
+          await press("Notify supplier");
+          await wait("Email is in simulation mode. No supplier email was sent.");
+          await rolePage("ops");
+          assert.equal(await page.getByRole("button",{name:"Settings & overrides"}).count(),0);
+          await press(/^PO approvals/);
+          await fill("Carrier","Test carrier");
+          await fill("Tracking reference","REF43");
+          await fill("Dispatched units","20");
+          await fill("Expected arrival",day(1));
+          await press("Record dispatch");
+          await wait("DISPATCHED");
+          await fill("Accepted units","20");
+          await fill("GRN reference","GRN43");
+          await fill("Warehouse","NORTH");
+          await fill("Batch number","LOT43");
+          await fill("Manufactured on",day(-5));
+          await fill("Batch expiry",day(90));
+          await press("Post verified receipt");
+          await wait("VERIFIED RESTOCKED");
+          assert.equal((await db.findOne("inventoryBatches",{organizationId:activeOrganization.id,batchNumber:"LOT43"})).qtyAvailable,20);
+          assert.deepEqual(errors,[]);
+          console.log("Demand, scenario CSV, backtesting, overrides, five mobile tabs, founder request, CA approval, simulated email, ops dispatch and supply receipt passed.");
+          return;
+        }
+        if(process.argv.includes("--wms")){
+          await page.goto(base+"/wms",{waitUntil:"domcontentloaded"});
+          const press=name=>page.getByRole("button",{name,exact:true}).first().click();
+          const fill=(name,text)=>page.getByPlaceholder(name,{exact:true}).first().fill(text);
+          const wait=t=>page.getByText(t,{exact:true}).first().waitFor();
+          await fill("Code (e.g. WH-GGN)","UI42");
+          await fill("Name","QA warehouse");
+          await press("Save Warehouse");
+          await wait("Warehouse saved.");
+          await press("Create Bin");
+          await wait("Bin created with barcode & QR.");
+          await press("Label");
+          await page.waitForFunction(()=>document.querySelector("#warehouse-label canvas")?.width===168);
+          assert(await page.locator("#warehouse-label svg rect").count()>15);
+          const barcode=await page.locator("#warehouse-label svg text").innerText().catch(()=>page.locator("#warehouse-label svg text").textContent());
+          // Feed both rendered symbols through the same camera decoder used by operators.
+          const codes=await page.locator("#warehouse-label").evaluate(async label=>{
+            const svg=label.querySelector("svg");
+            const xml=new XMLSerializer().serializeToString(svg);
+            const img=new Image();
+            img.src="data:image/svg+xml,"+encodeURIComponent(xml);
+            await img.decode();
+            const canvas=document.createElement("canvas");
+            canvas.width=img.width;canvas.height=img.height;
+            canvas.getContext("2d").drawImage(img,0,0);
+            const frames=[canvas,label.querySelector("canvas")];
+            Object.defineProperty(navigator.mediaDevices,"getUserMedia",{value:async()=>{
+              const image=frames.shift();
+              const video=document.createElement("canvas");
+              video.width=640;video.height=480;
+              const ctx=video.getContext("2d");
+              const stream=video.captureStream(8);
+              const timer=setInterval(()=>{
+                if(!stream.active){clearInterval(timer);return;}
+                ctx.fillStyle="#fff";ctx.fillRect(0,0,640,480);
+                ctx.drawImage(image,(640-image.width)/2,(480-image.height)/2);
+              },100);
+              return stream;
+            }});
+            return [svg.querySelector("text").textContent,label.lastElementChild.textContent];
+          });
+          await press("Close");
+          await press(/^Mobile scanner/);
+          for(const value of codes){
+            await press("Start camera");
+            await wait("Scanned: "+value);
+          }
+          await press("Execution & picklist");
+          await fill("Batch number","BATCH42");
+          await fill("Qty","8");
+          await fill("Doc ref (GRN/PO/ASN)","GRN42");
+          await press("Execute now");
+          await wait("Recorded GOODS_RECEIPT.");
+          await page.getByLabel("Movement",{exact:true}).selectOption("PUTAWAY");
+          await press("Execute now");
+          await wait("Recorded PUTAWAY.");
+          await wait("8 units ready to pick");
+          await press("Generate route-ordered picklist");
+          await press("Use pick");
+          await fill("Doc ref (GRN/PO/ASN)","ASN42");
+          await fill("Qty","9");
+          await press("Queue offline");
+          await page.reload({waitUntil:"domcontentloaded"});
+          await press(/^Mobile scanner .*1 queued/);
+          await press("Sync conflict-safe");
+          await wait("CONFLICT");
+          await wait("0 posted · 0 already recorded · 1 pending");
+          await fill("Scan EAN-13, batch, bin barcode, or PSLOC: QR",barcode);
+          await press("Lookup");
+          await page.locator("pre").filter({hasText:"BATCH42"}).waitFor();
+          page.once("dialog",d=>d.accept());
+          await press("Remove");
+          await press("Execution & picklist");
+          await page.getByLabel("Movement",{exact:true}).selectOption("RESERVE");
+          await fill("Batch number","BATCH42");
+          await fill("Doc ref (GRN/PO/ASN)","ASN42");
+          await fill("Qty","3");
+          await press("Queue offline");
+          await press(/^Mobile scanner/);
+          await press("Sync conflict-safe");
+          await wait("1 posted · 0 already recorded · 0 pending");
+          await wait("5 units ready to pick");
+          await press(/^Immutable ledger/);
+          await fill("Search bin, SKU, batch or hold","BATCH42");
+          await wait("Stock by bin and batch (1)");
+          const [file]=await Promise.all([page.waitForEvent("download"),press("Ledger CSV")]);
+          assert(fs.readFileSync(await file.path(),"utf8").includes("ASN42"));
+          await page.setViewportSize({width:390,height:840});
+          for(const tab of [/^Warehouses & bins/,/^Immutable ledger/,"Execution & picklist",/^Audits & transfers/,/^Mobile scanner/,/^Productivity & recalls/]){
+            await press(tab);
+            assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Mobile overflow "+tab);
+          }
+          for(const role of ["ops","ca"]){
+            const {invite}=await post("team/invite",{role,email:role+"42@example.com"},founder);
+            const {token}=await post("team/accept",{token:invite.token,name:"QA "+role,password});
+            assert(token);
+            await page.evaluate(t=>sessionStorage.setItem("qa-role-token",t),token);
+            await page.reload({waitUntil:"domcontentloaded"});
+            await wait("5 units ready to pick");
+            if(role==="ops")assert.equal(await page.getByRole("button",{name:"Save Warehouse"}).count(),0);
+            await press(/^Audits & transfers/);
+            if(role==="ops"){
+              await fill("Batch number","BATCH42");
+              await fill("Physical counted qty","4");
+              await fill("Audit note / reason","One damaged during handling");
+              await press("Record Count & Check Variance");
+              await wait("PENDING_APPROVAL");
+              assert.equal(await page.getByRole("button",{name:"Approve",exact:true}).count(),0);
+            }else{
+              await fill("Decision note","Verified in second count");
+              await press("Approve");
+              await wait("APPROVED");
+              await wait("4 units ready to pick");
+            }
+          }
+          assert.deepEqual(errors,[]);
+          console.log("WMS founder, ops count, CA approval, setup, camera QR and barcode labels, movement, picklist, mobile reload, conflict retention, sync, barcode lookup, ledger, CSV and six mobile tabs passed.");
+          return;
+        }
         await page.goto(base + "/settings?tab=connectors", { waitUntil: "domcontentloaded" });
         const panel = page.getByRole("region", { name: "Marketplace feeds" });
         const click = async (name) => panel.getByRole("button", { name, exact: true }).first().click();
@@ -222,7 +422,7 @@ const { NestFactory } = req("@nestjs/core");
           await page.getByText("Geographic opportunity").waitFor();
           await page.getByText(/480 daily exposure/).waitFor();
           await page.getByLabel("Comparison period").selectOption("30");
-          await page.getByText(/priced outages · 30d/).waitFor();
+          await page.getByText(/1 priced outage · 30d/).waitFor();
           await press("Map");
           await page.setViewportSize({ width: 390, height: 840 });
           await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth + 1);

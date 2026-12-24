@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { sanitizeCsvCell } from "../../common/utils/csv-sanitize.util";
+import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
 import type { InventoryBatchRecord, SkuMaster } from "../../database/database.types";
 import { check, norm, today } from "../tax/finance";
 import type { OperationsEvent } from "./operations";
@@ -30,6 +30,9 @@ export const MOVEMENT_TYPES = [
   "ADJUSTMENT",
   "TRANSFER_OUT",
   "TRANSFER_IN",
+  "RELEASE",
+  "DELIVERY_CONFIRM",
+  "RETURN_INSPECT",
   "RETURN_IN",
   "DAMAGE_MARK",
   "QUARANTINE_MOVE",
@@ -97,6 +100,7 @@ export type InventoryMovementRecord = {
   balanceToAfter: number | null;
   ref: string;
   actor: string;
+  destinationLocation?:string;
   clientOpId?: string;
   note?: string;
 };
@@ -113,6 +117,8 @@ export type AdjustmentRequestRecord = {
   auditType: "CYCLE_COUNT" | "PHYSICAL_AUDIT" | "DAMAGE" | "SHRINKAGE" | "CORRECTION";
   status: "PENDING_APPROVAL" | "APPROVED" | "REJECTED";
   requestedBy: string;
+  requesterId?: string;
+  expectedQty?: number;
   requestedAt: string;
   decidedBy?: string;
   decidedAt?: string;
@@ -162,7 +168,7 @@ export type WmsAdvancedEvent =
 export const WarehouseSchema = z.object({
   code: z.string().trim().min(2).max(24).regex(/^[A-Za-z0-9_-]+$/),
   name: z.string().trim().min(2).max(100),
-  city: z.string().trim().min(2).max(80),
+  city: z.string().trim().min(2).max(96),
   pincode: z.string().trim().regex(/^[1-9]\d{5}$/, "Enter a valid 6-digit Indian PIN code"),
   maxCapacityUnits: z.number().int().positive().max(100_000_000),
   pickStrategy: z.enum(["FEFO", "FIFO"]).default("FEFO"),
@@ -171,11 +177,11 @@ export const WarehouseSchema = z.object({
 
 export const BinLocationSchema = z.object({
   warehouseCode: z.string().trim().min(2).max(24),
-  zone: z.string().trim().min(1).max(16),
+  zone: z.string().trim().min(1).max(16).regex(/^[a-z0-9_-]+$/i),
   zoneType: z.enum(ZONE_TYPES).default("AMBIENT"),
-  rack: z.string().trim().min(1).max(16),
-  shelf: z.string().trim().min(1).max(16),
-  bin: z.string().trim().min(1).max(16),
+  rack: z.string().trim().min(1).max(16).regex(/^[a-z0-9_-]+$/i),
+  shelf: z.string().trim().min(1).max(16).regex(/^[a-z0-9_-]+$/i),
+  bin: z.string().trim().min(1).max(16).regex(/^[a-z0-9_-]+$/i),
   pickSequence: z.number().int().min(1).max(1_000_000).default(100),
   capacityUnits: z.number().int().positive().max(10_000_000),
   active: z.boolean().default(true),
@@ -200,38 +206,42 @@ export const WmsExecuteSchema = z.object({
     "PICK",
     "PACK_VERIFY",
     "DISPATCH_VERIFY",
-    "RETURN_IN",
+    "RELEASE",
+  "DELIVERY_CONFIRM",
+  "RETURN_INSPECT",
+  "RETURN_IN",
     "DAMAGE_MARK",
     "QUARANTINE_MOVE",
     "EXPIRY_HOLD",
   ]),
   warehouseCode: z.string().trim().min(2).max(24),
-  locationCode: z.string().trim().min(2).max(80),
-  sku: z.string().trim().min(1).max(80),
-  batchNumber: z.string().trim().min(1).max(80),
+  locationCode: z.string().trim().min(2).max(96),
+  sku: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
+  batchNumber: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
   expiryDate: z.string().date().optional(),
   qty: z.number().int().positive().max(10_000_000),
   ref: z.string().trim().min(2).max(120),
   note: z.string().trim().max(300).optional(),
+  destinationLocation:z.string().trim().min(2).max(96).optional(),
   clientOpId: z.string().trim().min(4).max(120).optional(),
 });
 
 export const AdjustmentRequestSchema = z.object({
   warehouseCode: z.string().trim().min(2).max(24),
-  locationCode: z.string().trim().min(2).max(80),
-  sku: z.string().trim().min(1).max(80),
-  batchNumber: z.string().trim().min(1).max(80),
+  locationCode: z.string().trim().min(2).max(96),
+  sku: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
+  batchNumber: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
   bucket: z.enum(STOCK_BUCKETS).default("available"),
-  qtyDelta: z.number().int().refine((n) => n !== 0, "Adjustment delta cannot be 0"),
+  qtyDelta: z.number().int().min(-10000000).max(10000000).refine((n) => n !== 0, "Adjustment delta cannot be 0"),
   reason: z.string().trim().min(3).max(400),
   auditType: z.enum(["CYCLE_COUNT", "PHYSICAL_AUDIT", "DAMAGE", "SHRINKAGE", "CORRECTION"]).default("CYCLE_COUNT"),
 });
 
 export const CycleCountSchema = z.object({
   warehouseCode: z.string().trim().min(2).max(24),
-  locationCode: z.string().trim().min(2).max(80),
-  sku: z.string().trim().min(1).max(80),
-  batchNumber: z.string().trim().min(1).max(80),
+  locationCode: z.string().trim().min(2).max(96),
+  sku: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
+  batchNumber: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
   bucket: z.enum(STOCK_BUCKETS).default("available"),
   countedQty: z.number().int().min(0).max(10_000_000),
   auditType: z.enum(["CYCLE_COUNT", "PHYSICAL_AUDIT"]).default("CYCLE_COUNT"),
@@ -245,19 +255,19 @@ export const AdjustmentDecisionSchema = z.object({
 
 export const TransferCreateSchema = z.object({
   fromWarehouse: z.string().trim().min(2).max(24),
-  fromLocation: z.string().trim().min(2).max(80),
+  fromLocation: z.string().trim().min(2).max(96),
   toWarehouse: z.string().trim().min(2).max(24),
-  toLocation: z.string().trim().min(2).max(80),
-  sku: z.string().trim().min(1).max(80),
-  batchNumber: z.string().trim().min(1).max(80),
+  toLocation: z.string().trim().min(2).max(96),
+  sku: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
+  batchNumber: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
   expiryDate: z.string().date().optional(),
   qty: z.number().int().positive().max(10_000_000),
   ref: z.string().trim().min(2).max(120),
 });
 
 export const RecallSchema = z.object({
-  sku: z.string().trim().min(1).max(80),
-  batchNumber: z.string().trim().min(1).max(80),
+  sku: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
+  batchNumber: z.string().trim().min(1).max(80).regex(/^[^|\x00-\x1f]+$/),
   reason: z.string().trim().min(3).max(400),
   active: z.boolean().default(true),
 });
@@ -311,6 +321,9 @@ export const DEFAULT_BUCKETS_FOR_MOVEMENT: Record<
   PICK: { from: "reserved", to: "reserved" },
   PACK_VERIFY: { from: "reserved", to: "reserved" },
   DISPATCH_VERIFY: { from: "reserved", to: "inTransit" },
+  RELEASE: { from: "reserved", to: "available" },
+  DELIVERY_CONFIRM: { from: "inTransit", to: "EXTERNAL" },
+  RETURN_INSPECT: { from: "returned", to: "quarantined" },
   RETURN_IN: { from: "EXTERNAL", to: "returned" },
   DAMAGE_MARK: { from: "available", to: "damaged" },
   QUARANTINE_MOVE: { from: "available", to: "quarantined" },
@@ -327,7 +340,7 @@ export function reconstructWmsState(history: OperationsEvent[]) {
   const recalls = new Map<string, RecallHoldRecord>();
   const appliedClientOps = new Set<string>();
   const balances = new Map<string, BucketBalances>();
-  const version = history.length;
+  const version = history.filter(e => e.payload.kind.startsWith("wms") && e.payload.kind !== "wmsOfflineOp").length;
 
   const ensureBal = (k: string) => {
     let b = balances.get(k);
@@ -358,7 +371,8 @@ export function reconstructWmsState(history: OperationsEvent[]) {
         continue;
       }
       if (m.bucketTo !== "EXTERNAL" && m.bucketFrom !== m.bucketTo) {
-        b[m.bucketTo] = m.balanceToAfter ?? b[m.bucketTo] + m.qty;
+        const dest=m.destinationLocation?ensureBal(balanceKey(m.warehouseCode,m.destinationLocation,m.sku,m.batchNumber)):b;
+        dest[m.bucketTo] = m.balanceToAfter ?? dest[m.bucketTo] + m.qty;
       }
     }
   }
@@ -396,12 +410,15 @@ export function applyMovementToBalances(
     bucketTo: StockBucket | "EXTERNAL";
     ref: string;
     actor: string;
+    destinationLocation?: string;
     clientOpId?: string;
     note?: string;
   },
 ): InventoryMovementRecord {
   const k = balanceKey(params.warehouseCode, params.locationCode, params.sku, params.batchNumber);
   const b = balances.get(k) ?? emptyBuckets();
+  const targetKey=params.destinationLocation?balanceKey(params.warehouseCode,params.destinationLocation,params.sku,params.batchNumber):k;
+  const target=targetKey===k?b:balances.get(targetKey)??emptyBuckets();
   let balanceFromAfter: number | null = null;
   let balanceToAfter: number | null = null;
 
@@ -415,8 +432,8 @@ export function applyMovementToBalances(
     balanceFromAfter = nextFrom;
   }
   if (params.bucketTo !== "EXTERNAL" && params.bucketFrom !== params.bucketTo) {
-    b[params.bucketTo] += params.qty;
-    balanceToAfter = b[params.bucketTo];
+    target[params.bucketTo] += params.qty;
+    balanceToAfter = target[params.bucketTo];
   } else if (params.bucketFrom !== "EXTERNAL" && params.bucketFrom === params.bucketTo) {
     check(
       b[params.bucketFrom] >= params.qty,
@@ -426,6 +443,7 @@ export function applyMovementToBalances(
     balanceToAfter = b[params.bucketTo];
   }
   balances.set(k, b);
+  balances.set(targetKey,target);
 
   return {
     id: `mov_${randomUUID().slice(0, 12)}`,
@@ -444,6 +462,7 @@ export function applyMovementToBalances(
     balanceToAfter,
     ref: params.ref,
     actor: params.actor,
+    ...(params.destinationLocation ? {destinationLocation:params.destinationLocation}:{}),
     ...(params.clientOpId ? { clientOpId: params.clientOpId } : {}),
     ...(params.note ? { note: params.note } : {}),
   };
@@ -479,6 +498,7 @@ export function buildOptimalPicklist(params: {
     const meta = params.batchMeta.get(`${bSku}|${bBatch}`);
     if (meta?.expiryDate && meta.expiryDate <= todayIso) continue;
     const bin = params.binMap.get(bLoc);
+    if (!bin?.active || bin.warehouseCode !== wh || ["QUARANTINE","RETURNS"].includes(bin.zoneType)) continue;
     candidates.push({
       locationCode: bLoc,
       batchNumber: bBatch,
@@ -575,26 +595,40 @@ export function verifyLedgerIntegrity(
   }
   const seenClientOps = new Set<string>();
   let doubleAllocationCount = 0;
-  let prev = "GENESIS";
-  for (const m of movements) {
+  const replay = new Map<string, BucketBalances>();
+  const digest = createHash("sha256");
+  let inconsistencies = 0;
+  for (const [i, m] of movements.entries()) {
     if (m.clientOpId) {
-      if (seenClientOps.has(m.clientOpId)) doubleAllocationCount += 1;
+      if (seenClientOps.has(m.clientOpId)) doubleAllocationCount++;
       seenClientOps.add(m.clientOpId);
     }
-    let h = 2166136261;
-    const raw = `${prev}|${m.seq}|${m.id}|${m.type}|${m.locationCode}|${m.sku}|${m.batchNumber}|${m.qty}`;
-    for (let i = 0; i < raw.length; i++) {
-      h ^= raw.charCodeAt(i);
-      h = Math.imul(h, 16777619);
+    digest.update(JSON.stringify(m));
+    const key = balanceKey(m.warehouseCode,m.locationCode,m.sku,m.batchNumber);
+    const b = replay.get(key) ?? emptyBuckets();
+    const targetKey=m.destinationLocation?balanceKey(m.warehouseCode,m.destinationLocation,m.sku,m.batchNumber):key;
+    const target=targetKey===key?b:replay.get(targetKey)??emptyBuckets();
+    if(m.seq !== i+1 || !Number.isSafeInteger(m.qty) || m.qty < (m.type === "CYCLE_COUNT" ? 0 : 1)) inconsistencies++;
+    if(m.bucketFrom !== m.bucketTo){
+      if(m.bucketFrom !== "EXTERNAL") b[m.bucketFrom] -= m.qty;
+      if(m.bucketTo !== "EXTERNAL") target[m.bucketTo] += m.qty;
     }
-    prev = (h >>> 0).toString(16).padStart(8, "0");
+    if((m.bucketFrom === "EXTERNAL" ? null : b[m.bucketFrom]) !== m.balanceFromAfter ||
+       (m.bucketTo === "EXTERNAL" ? null : target[m.bucketTo]) !== m.balanceToAfter) inconsistencies++;
+    if(STOCK_BUCKETS.some(bucket=>b[bucket]<0)) negativeBucketViolations++;
+    replay.set(key,b);
+    replay.set(targetKey,target);
+  }
+  for(const key of new Set([...balances.keys(), ...replay.keys()])){
+    if(STOCK_BUCKETS.some(bucket=>balances.get(key)?.[bucket] !== replay.get(key)?.[bucket])) inconsistencies++;
   }
   return {
-    valid: negativeBucketViolations === 0 && doubleAllocationCount === 0,
+    valid: !negativeBucketViolations && !doubleAllocationCount && !inconsistencies,
+    inconsistencies,
     movementsChecked: movements.length,
     negativeBucketViolations,
     doubleAllocationCount,
-    digest: prev,
+    digest: digest.digest("hex"),
   };
 }
 
@@ -615,6 +649,7 @@ export function buildWorkerProductivity(movements: InventoryMovementRecord[]) {
     }
   >();
   for (const m of movements) {
+    if(m.type==="TRANSFER_IN"&&m.bucketTo==="EXTERNAL")continue;
     const row = byActor.get(m.actor) ?? {
       actor: m.actor,
       totalActions: 0,
@@ -683,6 +718,11 @@ export function resolveScanCode(
       });
     return { kind: "SKU" as const, sku: { internalSku: sku.internalSku, title: sku.title, ean13Barcode: sku.ean13Barcode, hsnCode: sku.hsnCode }, stock };
   }
+  const locations = [...balances].filter(([key])=>key.split("|")[3] === upper).map(([key,b])=>{
+    const [warehouse,location,sku,batch] = key.split("|");
+    return { warehouse, location, sku, batch, ...b };
+  });
+  if(locations.length) return {kind:"BATCH" as const, batchNumber:upper,stock:locations};
   const batch = batches.find((b) => norm(b.batchNumber) === upper);
   if (batch) {
     return { kind: "BATCH" as const, batch: { id: batch.id, sku: batch.internalSku, batchNumber: batch.batchNumber, warehouseLocation: batch.warehouseLocation, expiryDate: batch.expiryDate, qtyAvailable: batch.qtyAvailable } };
@@ -694,12 +734,12 @@ export function buildWmsExportCsv(
   type: "locations" | "balances" | "ledger" | "transfers",
   data: {
     bins: BinLocationRecord[];
-    balanceRows: Array<{ warehouseCode: string; locationCode: string; sku: string; batchNumber: string } & BucketBalances>;
+    balanceRows: Array<{ warehouseCode: string; locationCode: string; sku: string; batchNumber: string; expiryDate?:string;hold?:string;pickable?:number } & BucketBalances>;
     movements: InventoryMovementRecord[];
     transfers: WarehouseTransferRecord[];
   },
 ): { fileName: string; csv: string } {
-  const row = (cells: unknown[]) => cells.map((c) => sanitizeCsvCell(c)).join(",");
+  const row = toSafeCsvRow;
   if (type === "locations") {
     const header = ["Location Code", "Warehouse", "Zone", "Zone Type", "Rack", "Shelf", "Bin", "Pick Seq", "Capacity", "Barcode", "QR Payload"];
     return {
@@ -708,10 +748,10 @@ export function buildWmsExportCsv(
     };
   }
   if (type === "ledger") {
-    const header = ["Seq", "At", "Type", "Warehouse", "Location", "SKU", "Batch", "Qty", "From", "To", "From After", "To After", "Ref", "Actor", "ClientOpId"];
+    const header = ["Seq", "At", "Type", "Warehouse", "Location", "SKU", "Batch", "Qty", "From", "To", "From After", "To After", "Ref", "Actor", "ClientOpId","Destination","Expiry","Note"];
     return {
       fileName: "pulseshelf-wms-ledger.csv",
-      csv: [row(header), ...data.movements.map((m) => row([m.seq, m.at, m.type, m.warehouseCode, m.locationCode, m.sku, m.batchNumber, m.qty, m.bucketFrom, m.bucketTo, m.balanceFromAfter ?? "", m.balanceToAfter ?? "", m.ref, m.actor, m.clientOpId ?? ""]))].join("\n"),
+      csv: [row(header), ...data.movements.map((m) => row([m.seq, m.at, m.type, m.warehouseCode, m.locationCode, m.sku, m.batchNumber, m.qty, m.bucketFrom, m.bucketTo, m.balanceFromAfter ?? "", m.balanceToAfter ?? "", m.ref, m.actor,m.clientOpId,m.destinationLocation,m.expiryDate,m.note]))].join("\n"),
     };
   }
   if (type === "transfers") {
@@ -721,9 +761,9 @@ export function buildWmsExportCsv(
       csv: [row(header), ...data.transfers.map((t) => row([t.id, t.fromWarehouse, t.fromLocation, t.toWarehouse, t.toLocation, t.sku, t.batchNumber, t.qty, t.status, t.ref, t.initiatedBy, t.initiatedAt, t.receivedAt ?? ""]))].join("\n"),
     };
   }
-  const header = ["Warehouse", "Location", "SKU", "Batch", "Available", "Reserved", "Damaged", "Quarantined", "In Transit", "Expired", "Returned"];
+  const header = ["Warehouse", "Location", "SKU", "Batch", "Available", "Reserved", "Damaged", "Quarantined", "In Transit", "Expired", "Returned","Expiry date","Hold","Ready to pick"];
   return {
     fileName: "pulseshelf-wms-balances.csv",
-    csv: [row(header), ...data.balanceRows.map((b) => row([b.warehouseCode, b.locationCode, b.sku, b.batchNumber, b.available, b.reserved, b.damaged, b.quarantined, b.inTransit, b.expired, b.returned]))].join("\n"),
+    csv: [row(header), ...data.balanceRows.map((b) => row([b.warehouseCode, b.locationCode, b.sku, b.batchNumber, b.available, b.reserved, b.damaged, b.quarantined, b.inTransit, b.expired, b.returned,b.expiryDate,b.hold,b.pickable]))].join("\n"),
   };
 }

@@ -35,6 +35,9 @@ export const RESTRICTED_COGS_KEYS = new Set<string>([
   "projectedNetMarginInr",
   "projectedMarginInr",
   "netProfitPerUnitInr",
+  "netMarginPaise",
+  "netIncrementalMarginPaise",
+  "estimatedCogsPaise",
 ]);
 
 export function maskRestrictedCogsFields<T>(

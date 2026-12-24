@@ -25,6 +25,8 @@ import { PlatformAdminModule } from "./modules/platform-admin/platform-admin.mod
 import { TaxModule } from "./modules/tax/tax.module";
 import { TeamModule } from "./modules/team/team.module";
 import { WorkspaceModule } from "./modules/workspace/workspace.module";
+import { GrowthIntelligenceModule } from "./modules/growth-intelligence/growth-intelligence.module";
+import { GrowthAdsModule } from "./modules/growth-ads/growth-ads.module";
 
 @Module({
   imports: [
@@ -50,6 +52,8 @@ import { WorkspaceModule } from "./modules/workspace/workspace.module";
     ScannerModule,
     LeadsModule,
     AiIntelligenceModule,
+    GrowthIntelligenceModule,
+    GrowthAdsModule,
     PlatformAuthModule,
     PlatformAdminModule,
   ],

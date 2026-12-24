@@ -1,4 +1,5 @@
-import { report, open, hours, view, sumInr, contribution, paisa } from "../../common/finance";
+import {growthOverview} from "../growth-intelligence/growth-overview";
+import { report, open, hours } from "../../common/finance";
 import {
   Injectable,
   Logger,
@@ -92,8 +93,17 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    const growth=await growthOverview(this.db,org,"founder");
+    const {pins,search,pricing,ads,tasks}=growth;
     const lines = [
-      `PulseShelf Monday 9:00 AM Brief — ${org.name}`,
+      "PulseShelf Monday 9:00 AM Brief — "+org.name+(org.workspaceMode==="SANDBOX"?" (sandbox)":""),
+      "Growth priorities",
+      pins?.known ? "Availability "+pins.availability+"% · "+pins.outages+" out of stock across "+pins.known+" known PIN listings" : "No current PIN readings",
+      search.latest ? "Top 10 shelf share "+search.share+"% · "+search.drops+" rank drops · latest "+search.latest.slice(0,10) : "Add keyword and rank observations",
+      pricing.latest ? pricing.alerts+" pricing alerts · "+pricing.undercuts+" undercuts · latest "+pricing.latest.slice(0,10) : "Add competitor prices",
+      ads.end ? "ROAS "+(ads.roas===null?"unavailable":ads.roas+"×")+" · "+ads.start+" to "+ads.end+" · "+ads.open+" ad recommendations" : "Import an ad report to measure ROAS",
+      ...tasks.map(t=>"- "+t.title+" · "+t.detail),
+      "Finance and orders",
       `1. Cash Status: ${this.formatInr(recoveredInr)} recovered · ${this.formatInr(recoverableInr)} open claims`,
       `2. Expiring Disputes: ${urgentCount} urgent (<24h)${topLeak ? ` · Top leak: ${topLeak.platform} ${topLeak.poNumber} (${this.formatInr(open(topLeak))})` : ""}`,
       `3. Open PO Risk: ${pos.length} open POs${urgentPo ? ` · Closest expiry: ${urgentPo.platform} ${urgentPo.poNumber} in ${urgentPo.expiryDaysLeft}d (${urgentPo.fillRatePenaltyPct}% penalty)` : ""}`,
@@ -101,7 +111,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     ];
     if (trippedStores > 0) {
       lines.push(
-        `5. Ad-Waste Circuit Breaker: ${trippedStores} dark-store clusters OOS/low DOH burning ${this.formatInr(dailyAdBleedInr)}/day — pause ads now`,
+        `5. Ad-Waste Circuit Breaker: ${trippedStores} dark-store clusters out of stock or low on cover. Estimated spend at risk ${this.formatInr(dailyAdBleedInr)}/day. Verify current stock before changing bids.`,
       );
     }
 
@@ -141,7 +151,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     if (isEmail) {
       const mailRes = await this.email.sendTransactional({
         to: recipient,
-        subject: messageText.split("\n")[0] || "PulseShelf Weekly Financial Brief",
+        subject: messageText.split("\n")[0] || "PulseShelf Weekly Growth Brief",
         text: messageText,
       });
       status = mailRes.delivered ? "SENT_EMAIL" : mailRes.error ? "FAILED" : "SENT_SIMULATED";
@@ -258,7 +268,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     let skippedDuplicateCount = 0;
 
     for (const org of orgs) {
-      if (org.mondayBriefEnabled === false) continue;
+      if (org.mondayBriefEnabled === false || org.workspaceMode==="SANDBOX") continue;
       const { urgentCount, previewText, logs } = await this.composeBriefForOrg(org.id);
       const owner = await this.db.findOne("users", { id: org.ownerUserId });
       const target = org.whatsappNumber || owner?.email;

@@ -93,6 +93,13 @@ export function planning(
   finance: boolean,
   q: z.infer<typeof scenario>,
   clock = Date.now(),
+  predictive?: (sku:string,history:Map<string,number>,fallback:number|null)=> {
+    rate:number|null;
+    cumulative:(days:number,multiplier:number,activeDays:number)=>number;
+    deviation:number;
+    serviceZ:number;
+    source:string;
+  },
 ) {
   const now = today(),
     stamp = Date.parse(now);
@@ -142,6 +149,7 @@ export function planning(
       return [
         f.sku,
         {
+          daily,
           mean,
           sd: Math.sqrt(values.reduce((v, x) => v + (x - mean) ** 2, 0) / 28),
           days: window.filter((x) => x != null).length,
@@ -160,7 +168,8 @@ export function planning(
       local = series.get(sku),
       analog = policy?.analog ? series.get(policy.analog) : undefined;
     const storeRate = stores.reduce((a, x) => a + x.dailyRunRate, 0);
-    const history = local?.days
+    const recent = !predictive || [...(local?.daily.keys()??[])].some(date=>date<=now && stamp-Date.parse(date)<7*day);
+    const history = local?.days && recent
       ? local
       : stores.length
         ? undefined
@@ -168,7 +177,7 @@ export function planning(
           ? analog
           : undefined;
     const scale = history && history !== local ? policy!.scale : 1;
-    const source =
+    const baseSource =
       history === local && history
         ? "Order history"
         : stores.length
@@ -176,7 +185,10 @@ export function planning(
           : history
             ? "Reference " + policy!.analog
             : "No demand data";
-    const rate = history ? history.mean * scale : stores.length ? storeRate : null;
+    const baseRate = history ? history.mean * scale : stores.length ? storeRate : null;
+    const prediction=predictive?.(sku,local?.daily??new Map(),baseRate);
+    const rate=prediction ? prediction.rate : baseRate;
+    const source=prediction?.source || baseSource;
     const lead = plan ? plan.lead + q.delay : null;
     const active = plan && plan.until >= now ? plan : undefined;
     const promotionDays = active ? 1 + (Date.parse(active.until) - stamp) / day : 0;
@@ -189,7 +201,9 @@ export function planning(
         ? 0.5 + (0.5 * sum(history.values.filter((_, j) => (j + i) % 7 === 0))) / (4 * history.mean)
         : 1,
     );
-    function units(n: number, r = rate ?? 0, mult = season * festival * promo) {
+    function units(n: number, r:number|undefined=undefined, mult = season * festival * promo) {
+      if(prediction && r===undefined) return safe(Math.ceil(round(prediction.cumulative(n,mult,promotionDays)*q.demand/100)));
+      r ??= rate??0;
       const days = Math.min(n, promotionDays);
       const weighted = (v: number) =>
         Math.floor(v / 7) * 7 + pattern.slice(0, v % 7).reduce((s, x) => s + x, 0);
@@ -198,13 +212,13 @@ export function planning(
       );
     }
     const forecast = rate == null ? null : units(q.horizon);
-    const baseline = rate == null ? null : units(q.horizon, rate, 1);
+    const baseline = rate == null ? null : units(q.horizon, undefined, 1);
     const leadDemand = lead && rate != null ? units(lead) : null;
     const safety =
       lead && rate != null
         ? Math.ceil(
-            ((1.65 *
-              Math.max((history?.sd ?? 0) * scale, Math.sqrt(rate)) *
+            (((prediction?.serviceZ ?? 1.65) *
+              (prediction ? (rate===0 ? 0 : prediction.deviation) : Math.max((history?.sd ?? 0) * scale, Math.sqrt(rate))) *
               Math.sqrt(lead) *
               q.demand) /
               100) *
@@ -340,9 +354,9 @@ export function planning(
       rate: rate == null ? null : round(rate),
       forecast,
       baseline,
-      festivalLift: baseline == null ? null : units(q.horizon, rate!, festival) - baseline,
-      promotionLift: baseline == null ? null : units(q.horizon, rate!, promo) - baseline,
-      seasonLift: baseline == null ? null : units(q.horizon, rate!, season) - baseline,
+      festivalLift: baseline == null ? null : units(q.horizon, undefined, festival) - baseline,
+      promotionLift: baseline == null ? null : units(q.horizon, undefined, promo) - baseline,
+      seasonLift: baseline == null ? null : units(q.horizon, undefined, season) - baseline,
       free,
       held,
       physical,

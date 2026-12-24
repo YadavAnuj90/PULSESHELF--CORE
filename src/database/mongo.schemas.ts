@@ -1073,3 +1073,265 @@ export const BillingSequenceModel =
 export const PlatformMfaChallengeModel =
   models.PlatformMfaChallenge ||
   model("PlatformMfaChallenge", PlatformMfaChallengeMongoSchema);
+
+// --- Growth Intelligence Collections (Search Rank, Share of Shelf & Competitor Pricing in integer paise) ---
+
+export const GrowthKeywordMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    keyword: { type: String, required: true },
+    normalizedKeyword: { type: String, required: true },
+    niche: { type: String, default: "general" },
+    targetPlatforms: { type: [String], default: [] },
+    targetCities: { type: [String], default: [] },
+    targetPinCodes: { type: [String], default: [] },
+    heroSkus: { type: [String], default: [] },
+    competitorBrands: { type: [String], default: [] },
+    fold1Cutoff: { type: Number, default: 6 },
+    rankDropThreshold: { type: Number, default: 3 },
+    estimatedDailyOrdersAtRank1: { type: Number, default: 25 },
+    heroUnitPricePaisa: { type: Number, default: 0 },
+    active: { type: Boolean, default: true },
+    createdAt: { type: String, required: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_keywords" },
+);
+GrowthKeywordMongoSchema.index({ organizationId: 1, normalizedKeyword: 1 }, { unique: true });
+export const GrowthKeywordModel =
+  models.GrowthKeyword || model("GrowthKeyword", GrowthKeywordMongoSchema);
+
+export const GrowthRankObservationMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    dedupHash: { type: String, required: true },
+    provider: { type: String, required: true },
+    batchRef: { type: String, required: true },
+    platform: { type: String, required: true },
+    city: { type: String, required: true },
+    pinCode: { type: String, required: true },
+    keyword: { type: String, required: true },
+    normalizedKeyword: { type: String, required: true },
+    brandName: { type: String, required: true },
+    isOwnBrand: { type: Boolean, default: false },
+    skuCode: { type: String, required: true },
+    productTitle: { type: String, required: true },
+    organicRank: { type: Number, default: null },
+    sponsoredRank: { type: Number, default: null },
+    slotPosition: { type: Number, required: true },
+    slotType: { type: String, enum: ["ORGANIC", "SPONSORED"], required: true },
+    inStock: { type: Boolean, default: true },
+    mrpPaisa: { type: Number, required: true },
+    sellingPricePaisa: { type: Number, required: true },
+    observedAt: { type: String, required: true },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_rank_observations" },
+);
+GrowthRankObservationMongoSchema.index({ organizationId: 1, dedupHash: 1 }, { unique: true });
+GrowthRankObservationMongoSchema.index({
+  organizationId: 1,
+  platform: 1,
+  city: 1,
+  pinCode: 1,
+  observedAt: -1,
+});
+export const GrowthRankObservationModel =
+  models.GrowthRankObservation ||
+  model("GrowthRankObservation", GrowthRankObservationMongoSchema);
+
+export const GrowthPriceObservationMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    dedupHash: { type: String, required: true },
+    provider: { type: String, required: true },
+    batchRef: { type: String, required: true },
+    platform: { type: String, required: true },
+    city: { type: String, required: true },
+    pinCode: { type: String, required: true },
+    skuCode: { type: String, required: true },
+    brandName: { type: String, required: true },
+    isOwnBrand: { type: Boolean, default: false },
+    matchedOwnSku: { type: String },
+    productTitle: { type: String, required: true },
+    packSizeValue: { type: Number, default: 100 },
+    packSizeUnit: { type: String, enum: ["g", "ml", "unit"], default: "g" },
+    mrpPaisa: { type: Number, required: true },
+    sellingPricePaisa: { type: Number, required: true },
+    discountPaisa: { type: Number, required: true },
+    discountPct: { type: Number, required: true },
+    effectivePer100Paisa: { type: Number, required: true },
+    promoTag: { type: String, default: "" },
+    inStock: { type: Boolean, default: true },
+    observedAt: { type: String, required: true },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_price_observations" },
+);
+GrowthPriceObservationMongoSchema.index({ organizationId: 1, dedupHash: 1 }, { unique: true });
+GrowthPriceObservationMongoSchema.index({
+  organizationId: 1,
+  platform: 1,
+  city: 1,
+  pinCode: 1,
+  observedAt: -1,
+});
+export const GrowthPriceObservationModel =
+  models.GrowthPriceObservation ||
+  model("GrowthPriceObservation", GrowthPriceObservationMongoSchema);
+
+export const GrowthAdUploadMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    fileHash: { type: String, required: true },
+    fileName: { type: String, required: true },
+    sourceKind: { type: String, required: true },
+    detectedPlatform: { type: String, required: true },
+    parsedRowsCount: { type: Number, required: true },
+    insertedCount: { type: Number, required: true },
+    updatedCount: { type: Number, required: true },
+    skippedUnchangedCount: { type: Number, required: true },
+    uploadedByUserId: { type: String, required: true },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_ad_uploads" },
+);
+GrowthAdUploadMongoSchema.index({ organizationId: 1, fileHash: 1 }, { unique: true });
+export const GrowthAdUploadModel =
+  models.GrowthAdUpload || model("GrowthAdUpload", GrowthAdUploadMongoSchema);
+
+export const GrowthAdRecordMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    lineHash: { type: String, required: true },
+    lastFileHash: { type: String, required: true },
+    sourceKind: { type: String, required: true },
+    platform: {
+      type: String,
+      enum: ["Blinkit", "Zepto", "Instamart", "BigBasket"],
+      required: true,
+    },
+    campaignName: { type: String, required: true },
+    adGroupName: { type: String, default: "Default Ad Group" },
+    keyword: { type: String, default: "" },
+    normalizedKeyword: { type: String, default: "" },
+    skuCode: { type: String, required: true },
+    productTitle: { type: String, default: "" },
+    city: { type: String, required: true },
+    date: { type: String, required: true },
+    impressions: { type: Number, required: true },
+    clicks: { type: Number, required: true },
+    ctr: { type: Number, required: true },
+    spendPaise: { type: Number, required: true },
+    directSalesPaise: { type: Number, required: true },
+    indirectSalesPaise: { type: Number, required: true },
+    totalSalesPaise: { type: Number, required: true },
+    roas: { type: Number, required: true },
+    acos: { type: Number, required: true },
+    cpcPaise: { type: Number, required: true },
+    orders: { type: Number, required: true },
+    dailyBudgetPaise: { type: Number, default: 0 },
+    createdAt: { type: String, required: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_ad_records" },
+);
+GrowthAdRecordMongoSchema.index({ organizationId: 1, lineHash: 1 }, { unique: true });
+GrowthAdRecordMongoSchema.index({ organizationId: 1, platform: 1, date: -1, city: 1 });
+export const GrowthAdRecordModel =
+  models.GrowthAdRecord || model("GrowthAdRecord", GrowthAdRecordMongoSchema);
+
+export const GrowthAdActionMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, index: true },
+    actionKey: { type: String, required: true },
+    actionType: {
+      type: String,
+      enum: [
+        "PAUSE_OOS_BLEED",
+        "CUT_BLEEDING_KEYWORD",
+        "SCALE_WINNER",
+        "DEFEND_SHELF_RANK",
+        "TRIM_CANNIBALIZATION",
+      ],
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["OPEN", "APPROVED", "APPLIED", "DISMISSED"],
+      required: true,
+      index: true,
+    },
+    platform: {
+      type: String,
+      enum: ["Blinkit", "Zepto", "Instamart", "BigBasket"],
+      required: true,
+    },
+    city: { type: String, required: true },
+    campaignName: { type: String, required: true },
+    adGroupName: { type: String, default: "" },
+    keyword: { type: String, default: "" },
+    skuCode: { type: String, default: "" },
+    headline: { type: String, required: true },
+    recommendedConsoleStep: { type: String, required: true },
+    currentDailySpendPaise: { type: Number, required: true },
+    recommendedDailyBudgetPaise: { type: Number, required: true },
+    recommendedBidDeltaPct: { type: Number, required: true },
+    dailyBurnSavedPaise: { type: Number, required: true },
+    estimatedMonthlyImpactPaise: { type: Number, required: true },
+    currentRoas: { type: Number, required: true },
+    currentAcos: { type: Number, required: true },
+    breakevenAcosPct: { type: Number, default: null },
+    oosSharePct: { type: Number, default: 0 },
+    inStockSharePct: { type: Number, default: 100 },
+    organicRank: { type: Number, default: null },
+    sponsoredRank: { type: Number, default: null },
+    competitorSponsoredCount: { type: Number, default: 0 },
+    observedDaysCount: { type: Number, default: 1 },
+    observedClicksCount: { type: Number, default: 0 },
+    dataConfidence: {
+      type: String,
+      enum: ["COLD_START", "INDICATIVE", "CALIBRATED"],
+      required: true,
+    },
+    exactFormulaExplanation: { type: String, required: true },
+    maskedFormulaExplanation: { type: String, required: true },
+    decisionNote: { type: String },
+    decidedByUserId: { type: String },
+    decidedByEmail: { type: String },
+    decidedAt: { type: String },
+    appliedAt: { type: String },
+    createdAt: { type: String, required: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_ad_actions" },
+);
+GrowthAdActionMongoSchema.index({ organizationId: 1, actionKey: 1 }, { unique: true });
+GrowthAdActionMongoSchema.index({ organizationId: 1, status: 1, estimatedMonthlyImpactPaise: -1 });
+export const GrowthAdActionModel =
+  models.GrowthAdAction || model("GrowthAdAction", GrowthAdActionMongoSchema);
+
+export const GrowthManagedAdsConfigMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    organizationId: { type: String, required: true, unique: true },
+    enabled: { type: Boolean, default: false },
+    feePercentage: { type: Number, default: 7.5 },
+    monthlyAdBudgetPaise: { type: Number, default: 20_000_000 },
+    targetRoas: { type: Number, default: 4.0 },
+    accountManager: { type: String, default: "PulseShelf Growth Desk" },
+    updatedByUserId: { type: String, required: true },
+    createdAt: { type: String, required: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, collection: "growth_managed_ads_configs" },
+);
+export const GrowthManagedAdsConfigModel =
+  models.GrowthManagedAdsConfig ||
+  model("GrowthManagedAdsConfig", GrowthManagedAdsConfigMongoSchema);

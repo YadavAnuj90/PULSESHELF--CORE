@@ -1,20 +1,13 @@
 import { z } from "zod";
 import { paisa, safe } from "../../common/finance";
-import { sanitizeCsvCell } from "../../common/utils/csv-sanitize.util";
-import type {
-  DarkStoreStockRecord,
-  PinCodeMonitorRecord,
-} from "../../database/database.types";
+import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
+import type { DarkStoreStockRecord, PinCodeMonitorRecord } from "../../database/database.types";
 import { norm, today } from "../tax/finance";
-import type { OperationsEvent } from "./operations";
+import { purchases, type OperationsEvent } from "./operations";
 import { planning, scenario } from "./planning";
 import type { Data } from "./supply";
 
-export const FORECAST_MODELS = [
-  "MOVING_AVG_7D",
-  "WEEKDAY_SEASONAL",
-  "EXPONENTIAL_SMOOTHING",
-] as const;
+export const FORECAST_MODELS = ["MOVING_AVG_7D", "WEEKDAY_SEASONAL", "EXPONENTIAL_SMOOTHING"] as const;
 export type ForecastModelName = (typeof FORECAST_MODELS)[number];
 
 export type ForecastOverrideRecord = {
@@ -63,10 +56,13 @@ export type ReplenishmentProposal = {
   status:
     | "PENDING_APPROVAL"
     | "APPROVED"
+    | "CANCELLED"
     | "REJECTED"
     | "SUPPLIER_NOTIFIED"
     | "DISPATCHED"
     | "VERIFIED_RESTOCKED";
+  requesterId?: string;
+  requestScenario?: { horizon: number; delay: number; demand: number };
   requestedBy: string;
   requestedAt: string;
   decidedBy?: string;
@@ -74,6 +70,8 @@ export type ReplenishmentProposal = {
   decisionNote?: string;
   supplierEmail?: string;
   supplierNotifiedAt?: string;
+  notifyStartedAt?: string;
+  notificationAttempt?: string;
   supplierNotificationStatus?: string;
   dispatch?: {
     carrier: string;
@@ -82,6 +80,7 @@ export type ReplenishmentProposal = {
     dispatchedAt: string;
     etaDate: string;
   };
+  receipts?: Receipt[];
   restock?: {
     receivedQty: number;
     grnRef: string;
@@ -92,6 +91,11 @@ export type ReplenishmentProposal = {
   };
 };
 
+type Receipt = z.infer<typeof VerifyRestockSchema> & {
+  lotId: string;
+  verifiedAt: string;
+  verifiedBy: string;
+};
 export type ModelVersionRecord = {
   id: string;
   version: string;
@@ -104,6 +108,10 @@ export type ModelVersionRecord = {
   driftStatus: "STABLE" | "DRIFT_UP" | "DRIFT_DOWN" | "INSUFFICIENT_DATA";
   evaluatedAt: string;
   evaluatedBy: string;
+  testedDays?: number;
+  forecastUnits?: number;
+  horizon?: number;
+  forecastModel?: ReplenishmentProposal["modelUsed"];
 };
 
 export type DemandReplenishmentEvent =
@@ -137,13 +145,22 @@ export const CreateProposalSchema = z.object({
   recommendedQty: z.number().int().positive().max(10_000_000),
   rationale: z.string().trim().min(3).max(500).optional(),
   supplierEmail: z.string().trim().email().optional(),
+  scenario: scenario.pick({ horizon: true, delay: true, demand: true }).optional(),
 });
 
+export const BatchProposalSchema = z.object({
+  items: z
+    .array(CreateProposalSchema.omit({ scenario: true }))
+    .min(1)
+    .max(100),
+  scenario: scenario.pick({ horizon: true, delay: true, demand: true }),
+});
 export const ProposalDecisionSchema = z.object({
   decision: z.enum(["APPROVED", "REJECTED"]),
   note: z.string().trim().min(2).max(400),
 });
 
+export const CancelProposalSchema = z.object({ note: z.string().trim().min(3).max(400) });
 export const SupplierNotifySchema = z.object({
   supplierEmail: z.string().trim().email(),
   message: z.string().trim().max(800).optional(),
@@ -157,12 +174,33 @@ export const DispatchProposalSchema = z.object({
 });
 
 export const VerifyRestockSchema = z.object({
-  receivedQty: z.number().int().min(0).max(10_000_000),
+  receivedQty: z.number().int().positive().max(10_000_000),
+  warehouse: z.string().trim().min(2).max(80),
+  manufacturedDate: z.string().date(),
+  expiryDate: z.string().date(),
+  closeShort: z.boolean().default(false),
+  shortReason: z.string().trim().min(3).max(200).optional(),
   grnRef: z.string().trim().min(2).max(100),
   batchNumber: z.string().trim().min(1).max(80),
 });
 
 // === State Reconstruction ===
+
+export const isOpen = (p: Pick<ReplenishmentProposal, "status">) =>
+  !["REJECTED", "VERIFIED_RESTOCKED", "CANCELLED"].includes(p.status);
+// Legacy purchase requests and forecast proposals draw on the same open-order budget.
+export function outstandingOrders(history: OperationsEvent[]) {
+  const state = reconstructDrState(history);
+  const proposals = state.proposals.filter(isOpen);
+  let committed = proposals.reduce((s, p) => safe(s + (p.estimatedSpendPaisa ?? 0)), 0);
+  const legacy = new Map<string, number>();
+  for (const p of purchases(history)) {
+    if (p.request.kind !== "requisition" || p.remaining <= 0 || p.decision === "reject") continue;
+    committed = safe(committed + safe(paisa(p.request.rate) * p.remaining));
+    legacy.set(p.request.sku, (legacy.get(p.request.sku) ?? 0) + p.remaining);
+  }
+  return { state, committed, legacy, proposals };
+}
 
 export function reconstructDrState(history: OperationsEvent[]) {
   let config: OptimizationConfig = { ...DEFAULT_OPT_CONFIG };
@@ -199,7 +237,10 @@ export type ModelScore = {
   accuracyPct: number | null;
 };
 
-export function backtestModels(dailySeries: Array<{ date: string; qty: number }>): {
+export function backtestModels(
+  dailySeries: Array<{ date: string; qty: number }>,
+  threshold = 25,
+): {
   models: ModelScore[];
   bestModel: ForecastModelName;
   weekdayAvg: number | null;
@@ -236,7 +277,10 @@ export function backtestModels(dailySeries: Array<{ date: string; qty: number }>
       : null;
 
   // Rolling one-step-ahead backtest for 3 models (start after day 7)
-  const evalBuckets: Record<ForecastModelName, { absErr: number; signedErr: number; sqErr: number; actual: number; count: number }> = {
+  const evalBuckets: Record<
+    ForecastModelName,
+    { absErr: number; signedErr: number; sqErr: number; actual: number; count: number }
+  > = {
     MOVING_AVG_7D: { absErr: 0, signedErr: 0, sqErr: 0, actual: 0, count: 0 },
     WEEKDAY_SEASONAL: { absErr: 0, signedErr: 0, sqErr: 0, actual: 0, count: 0 },
     EXPONENTIAL_SMOOTHING: { absErr: 0, signedErr: 0, sqErr: 0, actual: 0, count: 0 },
@@ -298,8 +342,8 @@ export function backtestModels(dailySeries: Array<{ date: string; qty: number }>
     const pMean = prior.reduce((s, x) => s + x.qty, 0) / prior.length;
     if (pMean > 0) {
       driftPct = Math.round(((rMean - pMean) / pMean) * 1000) / 10;
-      if (driftPct >= 25) driftStatus = "DRIFT_UP";
-      else if (driftPct <= -25) driftStatus = "DRIFT_DOWN";
+      if (driftPct >= threshold) driftStatus = "DRIFT_UP";
+      else if (driftPct <= -threshold) driftStatus = "DRIFT_DOWN";
       else driftStatus = "STABLE";
     }
   }
@@ -324,7 +368,8 @@ export function computeEoq(
   moq: number,
   pack: number,
 ): number {
-  if (!unitCostInr || unitCostInr <= 0 || dailyRate <= 0 || orderingCostInr <= 0) {
+  if (dailyRate <= 0) return 0;
+  if (!unitCostInr || unitCostInr <= 0 || orderingCostInr <= 0) {
     return Math.ceil(Math.max(moq, dailyRate * 14) / pack) * pack;
   }
   const annualDemand = dailyRate * 365;
@@ -344,7 +389,7 @@ export function buildDemandReplenishmentSnapshot(input: {
   delay?: number;
   demand?: number;
 }) {
-  const drState = reconstructDrState(input.history);
+  const { state: drState, committed: committedPaisa, legacy } = outstandingOrders(input.history);
   const cfg = drState.config;
   const q = scenario.parse({
     horizon: input.horizon ?? 14,
@@ -352,41 +397,129 @@ export function buildDemandReplenishmentSnapshot(input: {
     demand: input.demand ?? 100,
     carrying: Math.round(cfg.carryingRatePct),
   });
-  const basePlan = planning(input.d, input.stocks, input.finance, q);
   const nowDay = today();
-
-  // Build daily order history per SKU from supplyEvents / poRecords
-  const dailyBySku = new Map<string, Map<string, number>>();
-  for (const e of input.d.supplyEvents) {
-    if (e.payload.input.kind === "demand") {
-      const k = norm(e.payload.input.sku);
-      const m = dailyBySku.get(k) ?? new Map<string, number>();
-      m.set(e.payload.input.date, e.payload.input.qty);
-      dailyBySku.set(k, m);
+  const day = 86400000,
+    stamp = Date.parse(nowDay);
+  const analyses = new Map<string, ReturnType<typeof analyze>>();
+  function analyze(sku: string, daily: Map<string, number>, fallback: number | null) {
+    const series = [...daily]
+      .filter(([date]) => date <= nowDay && stamp - Date.parse(date) < 90 * day)
+      .map(([date, qty]) => ({ date, qty }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const bt = backtestModels(series, cfg.driftThresholdPct);
+    const score = bt.models.find((m) => m.model === bt.bestModel)!;
+    const fresh = !!series.length && stamp - Date.parse(series[series.length - 1].date) < 7 * day;
+    const cold = series.length < 8 || !fresh;
+    const override = drState.overrides.get(sku);
+    const start = override
+      ? Date.parse(new Date(Date.parse(override.createdAt) + 19800000).toISOString().slice(0, 10))
+      : 0;
+    const overrideDays = override
+      ? Math.max(
+          0,
+          Math.min(
+            override.horizonDays - (stamp - start) / day,
+            (Date.parse(override.expiresOn) - stamp) / day + 1,
+          ),
+        )
+      : 0;
+    const active = overrideDays > 0 ? override : null;
+    const recent = series.slice(-7);
+    const ma = recent.reduce((n, r) => n + r.qty, 0) / (recent.length || 1);
+    const ema = series.reduce((n, r) => 0.35 * r.qty + 0.65 * n, series[0]?.qty ?? 0);
+    const weekday = Array.from({ length: 7 }, (_, i) => {
+      const dow = new Date(stamp + i * day).getUTCDay();
+      const same = series.filter((r) => new Date(r.date).getUTCDay() === dow);
+      return same.length >= 2 ? same.reduce((n, r) => n + r.qty, 0) / same.length : ma;
+    });
+    const pattern = weekday.map((v) =>
+      cold
+        ? fresh
+          ? ma
+          : (fallback ?? 0)
+        : bt.bestModel === "WEEKDAY_SEASONAL"
+          ? v
+          : bt.bestModel === "EXPONENTIAL_SMOOTHING"
+            ? ema
+            : ma,
+    );
+    const total = (days: number) =>
+      Math.floor(days / 7) * pattern.reduce((a, b) => a + b, 0) +
+      pattern.slice(0, days % 7).reduce((a, b) => a + b, 0);
+    // Overrides replace the final daily demand only inside their configured window.
+    function cumulative(n: number, mult: number, activeDays: number) {
+      const covered = Math.min(n, overrideDays);
+      return (
+        covered * (active?.overrideDailyRate ?? 0) +
+        total(n) -
+        total(covered) +
+        (mult - 1) * (total(Math.min(n, activeDays)) - total(Math.min(covered, activeDays)))
+      );
     }
+    const rate = active || fresh || fallback !== null ? cumulative(q.horizon, 1, 0) / q.horizon : null;
+    const modelUsed: ReplenishmentProposal["modelUsed"] = active
+      ? "HUMAN_OVERRIDE"
+      : cold
+        ? "COLD_START"
+        : bt.bestModel;
+    const deviation = score.rmse ?? bt.stdDev;
+    return {
+      series,
+      bt,
+      score,
+      active,
+      overrideDays,
+      cold,
+      modelUsed,
+      rate,
+      cumulative,
+      deviation,
+      serviceZ: cfg.serviceLevelZ,
+      source: active ? "Manual override" : fresh ? "Recorded demand" : "",
+    };
   }
-  for (const po of input.d.poRecords) {
-    if ((po.status as string) === "REJECTED") continue;
-    const k = norm(po.internalSku);
-    const dt = po.createdAt.slice(0, 10);
-    const m = dailyBySku.get(k) ?? new Map<string, number>();
-    m.set(dt, (m.get(dt) ?? 0) + po.poQty);
-    dailyBySku.set(k, m);
-  }
-
-  // PIN-code demand aggregation
-  const pinAgg = new Map<string, { pinCode: string; city: string; platform: string; sku: string; dailyRunRate: number; onHand: number }>();
+  const basePlan = planning(input.d, input.stocks, input.finance, q, Date.now(), (sku, daily, fallback) => {
+    const model = analyze(sku, daily, fallback);
+    analyses.set(sku, model);
+    return model;
+  });
+  const pinAgg = new Map<
+    string,
+    {
+      pinCode: string;
+      city: string;
+      platform: string;
+      sku: string;
+      dailyRunRate: number;
+      onHand: number | null;
+      store: string;
+      checkedAt?: string;
+      need: number | null;
+    }
+  >();
   for (const m of input.monitors) {
     if (!m.enabled) continue;
-    const k = `${m.pinCode}|${m.platform}|${norm(m.internalSku)}`;
-    const prev = pinAgg.get(k);
-    pinAgg.set(k, {
+    const key = JSON.stringify([m.pinCode, m.platform, norm(m.internalSku), m.darkStoreCode || ""]);
+    const existing = pinAgg.get(key);
+    if (existing && (existing.checkedAt ?? "") >= (m.lastCheckedAt ?? "")) continue;
+    const age = Date.now() - Date.parse(m.lastCheckedAt ?? "");
+    const onHand = age >= 0 && age <= day && m.lastOnHandEstimate != null ? m.lastOnHandEstimate : null;
+    pinAgg.set(key, {
       pinCode: m.pinCode,
       city: m.city,
       platform: m.platform,
       sku: norm(m.internalSku),
-      dailyRunRate: (prev?.dailyRunRate ?? 0) + m.dailyRunRate,
-      onHand: (prev?.onHand ?? 0) + (m.lastOnHandEstimate ?? 0),
+      store: m.darkStoreCode || "",
+      checkedAt: m.lastCheckedAt,
+      dailyRunRate: m.dailyRunRate,
+      onHand,
+      need:
+        onHand === null
+          ? null
+          : Math.max(
+              0,
+              Math.ceil((m.dailyRunRate * (q.horizon + m.safetyStockDays) * q.demand) / 100) - onHand,
+            ),
     });
   }
 
@@ -396,33 +529,25 @@ export function buildDemandReplenishmentSnapshot(input: {
   const rawRows = basePlan.rows.map((row) => {
     const skuKey = norm(row.sku);
     const skuObj = skuMasterMap.get(skuKey);
-    const histMap = dailyBySku.get(skuKey) ?? new Map<string, number>();
-    const series = [...histMap.entries()].map(([date, qty]) => ({ date, qty }));
-    const bt = backtestModels(series);
-    const activeOverride = drState.overrides.get(skuKey);
-    const overrideActive = activeOverride && activeOverride.expiresOn >= nowDay ? activeOverride : null;
-    const isColdStart = series.length < 7;
-    const effectiveRate = overrideActive ? overrideActive.overrideDailyRate : (row.rate ?? 0);
-    const modelUsed: ForecastModelName | "HUMAN_OVERRIDE" | "COLD_START" = overrideActive
-      ? "HUMAN_OVERRIDE"
-      : isColdStart
-        ? "COLD_START"
-        : bt.bestModel;
-
-    const forecastMean = overrideActive
-      ? Math.ceil(overrideActive.overrideDailyRate * q.horizon)
-      : (row.forecast ?? 0);
-    const spread = Math.ceil(cfg.serviceLevelZ * bt.stdDev * Math.sqrt(q.horizon));
-    const fallbackSpread = Math.ceil(forecastMean * (isColdStart ? 0.4 : 0.18));
-    const ciHalf = bt.stdDev > 0 ? Math.max(spread, Math.ceil(forecastMean * 0.08)) : fallbackSpread;
-    const forecastLow = Math.max(0, forecastMean - ciHalf);
-    const forecastHigh = forecastMean + ciHalf;
-    const confidencePct = overrideActive
-      ? 90
-      : isColdStart
-        ? 45
-        : Math.min(95, Math.max(55, Math.round((bt.models.find((m) => m.model === bt.bestModel)?.accuracyPct ?? 75))));
-
+    const {
+      series,
+      bt,
+      score,
+      active: overrideActive,
+      overrideDays,
+      cold: isColdStart,
+      modelUsed,
+      deviation,
+    } = analyses.get(skuKey)!;
+    const forecastMean = row.forecast ?? 0;
+    const effectiveRate = forecastMean / q.horizon;
+    const confidencePct = overrideActive || isColdStart ? null : score.accuracyPct;
+    const spread =
+      confidencePct === null
+        ? null
+        : Math.ceil((cfg.serviceLevelZ * deviation * Math.sqrt(q.horizon) * q.demand) / 100);
+    const forecastLow = spread === null ? null : Math.max(0, forecastMean - spread);
+    const forecastHigh = spread === null ? null : forecastMean + spread;
     const unitCostInr = skuObj?.baseCogs ?? null;
     const eoqQty = computeEoq(
       effectiveRate,
@@ -433,27 +558,23 @@ export function buildDemandReplenishmentSnapshot(input: {
       row.pack,
     );
 
-    const recommendedQty = overrideActive
-      ? Math.max(0, Math.ceil((Math.max(row.moq, overrideActive.overrideDailyRate * (q.horizon + (row.lead ?? 3)) - row.free)) / row.pack) * row.pack)
-      : (row.order ?? 0);
-
-    const estimatedSpendPaisa =
-      input.finance && unitCostInr && recommendedQty > 0
-        ? safe(paisa(unitCostInr) * recommendedQty)
-        : input.finance
-          ? 0
-          : null;
-
+    const open = drState.proposals.find((p) => p.sku === skuKey && isOpen(p));
+    const recommendedQty = open || legacy.has(skuKey) ? 0 : (row.order ?? 0);
+    const estimatedSpendPaisa = input.finance ? 0 : null;
     const explainability = [
-      `Model: ${modelUsed} (${confidencePct}% confidence${isColdStart ? " · cold-start fallback" : ""})`,
-      overrideActive ? `Human override active (${overrideActive.overrideDailyRate}/d until ${overrideActive.expiresOn})` : null,
-      `EOQ: ${eoqQty} units · MOQ: ${row.moq} · Pack: ${row.pack}`,
-      bt.driftStatus === "DRIFT_UP" || bt.driftStatus === "DRIFT_DOWN"
-        ? `Forecast drift alert: ${bt.driftStatus} (${bt.driftPct}%)`
+      `${row.source} · ${series.length} observations`,
+      overrideActive
+        ? `Override ${overrideActive.overrideDailyRate}/day for ${overrideDays} more days`
         : null,
-      row.expiry ? `Shelf-life constraint: ${row.expiry} units at expiry risk` : null,
+      row.lead === null
+        ? "Set supplier and lead time in Supply"
+        : `Lead ${row.lead}d · safety ${row.safety ?? "—"} · usable ${row.usable ?? "—"}`,
+      `MOQ ${row.moq} · pack ${row.pack}`,
+      legacy.has(skuKey) ? `Open purchase request · ${legacy.get(skuKey)} units pending` : null,
+      open ? `Open PO ${open.id} · ${open.status}` : null,
+      bt.driftPct !== null ? `Drift ${bt.driftPct}%` : null,
+      row.expiry ? `${row.expiry} at expiry risk` : null,
     ].filter(Boolean) as string[];
-
     return {
       sku: row.sku,
       skuTitle: skuObj?.title || row.sku,
@@ -462,8 +583,9 @@ export function buildDemandReplenishmentSnapshot(input: {
       isColdStart,
       observedDays: series.length,
       rate: row.rate,
-      effectiveDailyRate: effectiveRate,
+      effectiveDailyRate: Math.round(effectiveRate * 100) / 100,
       forecastMean,
+      hasDemand: row.forecast !== null,
       forecastLow,
       forecastHigh,
       confidencePct,
@@ -478,7 +600,7 @@ export function buildDemandReplenishmentSnapshot(input: {
       backtestModels: bt.models,
       safetyStock: row.safety,
       reorderPoint: row.reorder,
-      eoqQty,
+      eoqQty: input.finance ? eoqQty : null,
       leadDays: row.lead,
       moq: row.moq,
       pack: row.pack,
@@ -489,37 +611,40 @@ export function buildDemandReplenishmentSnapshot(input: {
       capitalConstrainedQty: recommendedQty,
       capitalDeferredQty: 0,
       unitCostInr: input.finance ? unitCostInr : null,
-      estimatedSpendPaisa,
+      estimatedSpendPaisa: estimatedSpendPaisa as number | null,
       estimatedSpendInr: estimatedSpendPaisa !== null ? estimatedSpendPaisa / 100 : null,
       override: overrideActive,
       status: row.status,
-      supplier: row.plan?.supplier || "Default Supplier",
+      supplier: row.plan?.supplier || "",
       explainability,
       destinations: row.destinations,
     };
   });
 
-  // Apply Working Capital Budget Constraint greedily by highest urgency (stockout gap / spend)
-  let budgetLeftPaisa = safe(paisa(cfg.workingCapitalBudgetInr));
-  const sortedForCap = [...rawRows].sort((a, b) => (b.recommendedQty - b.freeStock) - (a.recommendedQty - a.freeStock));
+  // Allocate whole packs by reorder shortfall, breaking ties by SKU.
+
+  let budgetLeftPaisa = Math.max(0, paisa(cfg.workingCapitalBudgetInr) - committedPaisa);
+  const sortedForCap = [...rawRows].sort(
+    (a, b) =>
+      (b.reorderPoint ?? 0) - (b.usableStock ?? 0) - ((a.reorderPoint ?? 0) - (a.usableStock ?? 0)) ||
+      a.sku.localeCompare(b.sku),
+  );
   for (const r of sortedForCap) {
-    if (r.recommendedQty <= 0) continue;
-    const costInr = skuMasterMap.get(norm(r.sku))?.baseCogs ?? 0;
-    if (costInr <= 0 || cfg.workingCapitalBudgetInr <= 0) continue;
-    const costPaisa = paisa(costInr);
-    const fullSpend = safe(costPaisa * r.recommendedQty);
-    if (fullSpend <= budgetLeftPaisa) {
-      budgetLeftPaisa -= fullSpend;
-    } else {
-      const affordableRaw = Math.floor(budgetLeftPaisa / costPaisa);
-      const capped = Math.floor(affordableRaw / r.pack) * r.pack;
-      r.capitalConstrainedQty = Math.max(0, capped);
-      r.capitalDeferredQty = Math.max(0, r.recommendedQty - r.capitalConstrainedQty);
-      r.explainability.push(
-        `Working capital cap applied: ${r.capitalDeferredQty} units deferred (budget ₹${cfg.workingCapitalBudgetInr.toLocaleString("en-IN")})`,
-      );
-      budgetLeftPaisa = Math.max(0, budgetLeftPaisa - capped * costPaisa);
+    if (!r.recommendedQty) continue;
+    const cost = paisa(skuMasterMap.get(norm(r.sku))?.baseCogs ?? 0);
+    const affordable = cost > 0 ? Math.floor(budgetLeftPaisa / cost / r.pack) * r.pack : 0;
+    r.capitalConstrainedQty = affordable >= r.moq ? Math.min(affordable, r.recommendedQty) : 0;
+    r.capitalDeferredQty = r.recommendedQty - r.capitalConstrainedQty;
+    const spend = safe(cost * r.capitalConstrainedQty);
+    budgetLeftPaisa -= spend;
+    if (input.finance) {
+      r.estimatedSpendPaisa = spend;
+      r.estimatedSpendInr = spend / 100;
     }
+    if (r.capitalDeferredQty)
+      r.explainability.push(
+        cost > 0 ? `${r.capitalDeferredQty} deferred by budget or pack size` : "Enter a positive unit cost",
+      );
   }
 
   // Transfer recommendations (surplus warehouse -> deficit destinations)
@@ -541,12 +666,15 @@ export function buildDemandReplenishmentSnapshot(input: {
     ok: true,
     asOf: basePlan.asOf,
     scenario: q,
-    config: cfg,
+    config: input.finance ? cfg : null,
     canConfigure: input.finance,
     summary: {
+      committedInr: input.finance ? committedPaisa / 100 : null,
+      remainingInr: input.finance ? budgetLeftPaisa / 100 : null,
       totalSkus: rawRows.length,
       coldStartSkus: rawRows.filter((r) => r.isColdStart).length,
-      driftAlerts: rawRows.filter((r) => r.driftStatus === "DRIFT_UP" || r.driftStatus === "DRIFT_DOWN").length,
+      driftAlerts: rawRows.filter((r) => r.driftStatus === "DRIFT_UP" || r.driftStatus === "DRIFT_DOWN")
+        .length,
       activeOverrides: rawRows.filter((r) => Boolean(r.override)).length,
       pendingProposals: drState.proposals.filter((p) => p.status === "PENDING_APPROVAL").length,
       totalRecommendedUnits: rawRows.reduce((s, r) => s + r.recommendedQty, 0),
@@ -554,16 +682,18 @@ export function buildDemandReplenishmentSnapshot(input: {
       totalDeferredUnits: rawRows.reduce((s, r) => s + r.capitalDeferredQty, 0),
       workingCapitalBudgetInr: input.finance ? cfg.workingCapitalBudgetInr : null,
       totalEstimatedSpendInr: input.finance
-        ? rawRows.reduce((s, r) => s + (r.estimatedSpendInr ?? 0), 0)
+        ? rawRows.reduce((s, r) => safe(s + (r.estimatedSpendPaisa ?? 0)), 0) / 100
         : null,
     },
     rows: rawRows,
-    pinDemand: [...pinAgg.values()],
+    pinDemand: [...pinAgg.values()].sort((a, b) => (b.need ?? -1) - (a.need ?? -1)),
     platformDemand: basePlan.markets,
     cityDemand: basePlan.cities,
     transferRecommendations,
     proposals: drState.proposals.map((p) => ({
       ...p,
+      rationale: input.finance ? p.rationale : "",
+      eoqQty: input.finance ? p.eoqQty : null,
       unitCostInr: input.finance ? p.unitCostInr : null,
       estimatedSpendPaisa: input.finance ? p.estimatedSpendPaisa : null,
       estimatedSpendInr: input.finance && p.estimatedSpendPaisa !== null ? p.estimatedSpendPaisa / 100 : null,
@@ -577,24 +707,116 @@ export function buildDrExportCsv(
   snap: ReturnType<typeof buildDemandReplenishmentSnapshot>,
   includeFinance: boolean,
 ): { fileName: string; csv: string } {
-  const row = (cells: unknown[]) => cells.map((c) => sanitizeCsvCell(c)).join(",");
+  const row = toSafeCsvRow;
   if (type === "proposals") {
-    const header = ["ID", "SKU", "Supplier", "Status", "Recommended Qty", "Capital Capped Qty", ...(includeFinance ? ["Est. Spend (INR)"] : []), "Model", "Requested By", "Decided By", "Tracking Ref", "GRN Ref"];
+    const header = [
+      "ID",
+      "SKU",
+      "Supplier",
+      "Status",
+      "Recommended Qty",
+      "Capital Capped Qty",
+      ...(includeFinance ? ["Est. Spend (INR)"] : []),
+      "Model",
+      "Requested By",
+      "Decided By",
+      "Tracking Ref",
+      "GRN Ref",
+    ];
     return {
       fileName: "pulseshelf-replenishment-proposals.csv",
-      csv: [row(header), ...snap.proposals.map((p) => row([p.id, p.sku, p.supplier, p.status, p.recommendedQty, p.capitalConstrainedQty, ...(includeFinance ? [p.estimatedSpendInr?.toFixed(2) ?? ""] : []), p.modelUsed, p.requestedBy, p.decidedBy ?? "", p.dispatch?.trackingRef ?? "", p.restock?.grnRef ?? ""]))].join("\n"),
+      csv: [
+        row(header),
+        ...snap.proposals.map((p) =>
+          row([
+            p.id,
+            p.sku,
+            p.supplier,
+            p.status,
+            p.recommendedQty,
+            p.capitalConstrainedQty,
+            ...(includeFinance ? [p.estimatedSpendInr?.toFixed(2) ?? ""] : []),
+            p.modelUsed,
+            p.requestedBy,
+            p.decidedBy ?? "",
+            p.dispatch?.trackingRef ?? "",
+            p.restock?.grnRef ?? "",
+          ]),
+        ),
+      ].join("\n"),
     };
   }
   if (type === "backtest") {
-    const header = ["SKU", "Model", "Tested Days", "WAPE %", "Bias %", "MAE", "RMSE", "Accuracy %", "Drift Status"];
+    const header = [
+      "SKU",
+      "Model",
+      "Tested Days",
+      "WAPE %",
+      "Bias %",
+      "MAE",
+      "RMSE",
+      "Accuracy %",
+      "Drift Status",
+    ];
     const lines = snap.rows.flatMap((r) =>
-      r.backtestModels.map((m) => row([r.sku, m.model, m.testedDays, m.wapePct ?? "", m.biasPct ?? "", m.mae ?? "", m.rmse ?? "", m.accuracyPct ?? "", r.driftStatus])),
+      r.backtestModels.map((m) =>
+        row([
+          r.sku,
+          m.model,
+          m.testedDays,
+          m.wapePct ?? "",
+          m.biasPct ?? "",
+          m.mae ?? "",
+          m.rmse ?? "",
+          m.accuracyPct ?? "",
+          r.driftStatus,
+        ]),
+      ),
     );
     return { fileName: "pulseshelf-forecast-backtest.csv", csv: [row(header), ...lines].join("\n") };
   }
-  const header = ["SKU", "Model", "Cold Start", "Forecast Mean", "CI Low", "CI High", "Confidence %", "Weekday Avg", "Weekend Avg", "EOQ", "Safety Stock", "Reorder Point", "Recommended Qty", "Capital Constrained", "Deferred", ...(includeFinance ? ["Est. Spend (INR)"] : [])];
+  const header = [
+    "SKU",
+    "Model",
+    "Cold Start",
+    "Forecast Mean",
+    "CI Low",
+    "CI High",
+    "Backtest accuracy %",
+    "Weekday Avg",
+    "Weekend Avg",
+    "EOQ",
+    "Safety Stock",
+    "Reorder Point",
+    "Recommended Qty",
+    "Capital Constrained",
+    "Deferred",
+    ...(includeFinance ? ["Est. Spend (INR)"] : []),
+  ];
   return {
     fileName: "pulseshelf-demand-forecasts.csv",
-    csv: [row(header), ...snap.rows.map((r) => row([r.sku, r.modelUsed, r.isColdStart ? "YES" : "NO", r.forecastMean, r.forecastLow, r.forecastHigh, r.confidencePct, r.weekdayAvg ?? "", r.weekendAvg ?? "", r.eoqQty, r.safetyStock ?? "", r.reorderPoint ?? "", r.recommendedQty, r.capitalConstrainedQty, r.capitalDeferredQty, ...(includeFinance ? [r.estimatedSpendInr?.toFixed(2) ?? ""] : [])]))].join("\n"),
+    csv: [
+      row(header),
+      ...snap.rows.map((r) =>
+        row([
+          r.sku,
+          r.modelUsed,
+          r.isColdStart ? "YES" : "NO",
+          r.hasDemand ? r.forecastMean : "",
+          r.forecastLow,
+          r.forecastHigh,
+          r.confidencePct,
+          r.weekdayAvg ?? "",
+          r.weekendAvg ?? "",
+          r.eoqQty,
+          r.safetyStock ?? "",
+          r.reorderPoint ?? "",
+          r.recommendedQty,
+          r.capitalConstrainedQty,
+          r.capitalDeferredQty,
+          ...(includeFinance ? [r.estimatedSpendInr?.toFixed(2) ?? ""] : []),
+        ]),
+      ),
+    ].join("\n"),
   };
 }

@@ -21,14 +21,15 @@ import { ApiAuthSecurity, ApiZodBody } from "../../common/swagger/zod-openapi.ut
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { DatabaseService } from "../../database/database.service";
 import type { User } from "../../database/database.types";
-import { check, norm } from "../tax/finance";
+import { z } from "zod";
+import { allow, capacity, checkLayout, location, lotExpiry, move, saleable, stockCount } from "./wms-rules";
+import { check, norm, today } from "../tax/finance";
 import { event, type OperationsEvent } from "./operations";
 import {
   AdjustmentDecisionSchema,
   AdjustmentRequestSchema,
   BinLocationSchema,
   CycleCountSchema,
-  DEFAULT_BUCKETS_FOR_MOVEMENT,
   OfflineSyncSchema,
   RecallSchema,
   STOCK_BUCKETS,
@@ -37,8 +38,6 @@ import {
   WarehouseSchema,
   WmsExecuteSchema,
   applyMovementToBalances,
-  assertBinCapacity,
-  balanceKey,
   buildOptimalPicklist,
   buildWmsExportCsv,
   buildWorkerProductivity,
@@ -98,11 +97,25 @@ export class WmsAdvancedController {
     skus: { internalSku: string; title: string; ean13Barcode?: string; hsnCode: string }[],
     batches: { id: string; internalSku: string; batchNumber: string; warehouseLocation: string; expiryDate: string; manufacturedDate: string; qtyAvailable: number }[],
     finance: boolean,
+    fullLedger = false,
   ) {
     const state = reconstructWmsState(history);
+    const expiryByBatch=new Map<string,string>();
+    function recordExpiry(sku:string,batch:string,date?:string){
+      const key=norm(sku)+"|"+norm(batch);
+      if(date && date < (expiryByBatch.get(key)??"9999-99-99"))expiryByBatch.set(key,date);
+    }
+    for(const b of batches)recordExpiry(b.internalSku,b.batchNumber,b.expiryDate);
+    for(const m of state.movementsChrono)recordExpiry(m.sku,m.batchNumber,m.expiryDate);
+    const day=today();
     const balanceRows = [...state.balances.entries()].map(([k, bal]) => {
       const [warehouseCode, locationCode, sku, batchNumber] = k.split("|");
-      return { warehouseCode, locationCode, sku, batchNumber, ...bal };
+      const expiryDate=expiryByBatch.get(sku+"|"+batchNumber);
+      const bin=state.binMap.get(locationCode);
+      const hold = state.recallMap.get(sku+"|"+batchNumber)?.active ? "Recall" :
+        expiryDate && expiryDate<=day ? "Expired" :
+        !bin?.active || !state.warehouseMap.get(warehouseCode)?.active || ["RETURNS","QUARANTINE"].includes(bin.zoneType) ? "Restricted bin" : "";
+      return { warehouseCode, locationCode, sku, batchNumber, ...bal,expiryDate,hold,pickable:hold?0:bal.available };
     });
 
     const totals = emptyBuckets();
@@ -144,6 +157,7 @@ export class WmsAdvancedController {
         warehouses: warehouses.length,
         bins: bins.length,
         ...totals,
+        pickable:balanceRows.reduce((n,b)=>n+b.pickable,0),
         movementsCount: state.movements.length,
         pendingAdjustments: state.adjustments.filter((a) => a.status === "PENDING_APPROVAL").length,
         inTransitTransfers: state.transfers.filter((t) => t.status === "IN_TRANSIT").length,
@@ -151,9 +165,9 @@ export class WmsAdvancedController {
       },
       warehouses,
       bins,
-      permissions: state.permissions,
+      permissions: finance ? state.permissions : [],
       balanceRows,
-      movements: state.movements.slice(0, 150),
+      movements: fullLedger ? state.movements : state.movements.slice(0, 150),
       adjustments: state.adjustments,
       transfers: state.transfers,
       recalls: state.recalls,
@@ -201,8 +215,10 @@ export class WmsAdvancedController {
       const { organizationId } = await this.scope(user);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
-      const fromMs = from ? Date.parse(from + "T00:00:00.000Z") : 0;
-      const toMs = to ? Date.parse(to + "T23:59:59.999Z") : Number.MAX_SAFE_INTEGER;
+      check((!from || z.string().date().safeParse(from).success) && (!to || z.string().date().safeParse(to).success) &&
+        (!from || !to || from<=to), "Enter a valid date range in IST.");
+      const fromMs = from ? Date.parse(from + "T00:00:00.000+05:30") : 0;
+      const toMs = to ? Date.parse(to + "T23:59:59.999+05:30") : Number.MAX_SAFE_INTEGER;
       const opening = emptyBuckets();
       const closing = emptyBuckets();
       for (const m of state.movementsChrono) {
@@ -225,7 +241,7 @@ export class WmsAdvancedController {
   @ApiQuery({ name: "code", required: true })
   @ApiOkResponse({ description: "Resolved warehouse entity." })
   async scan(@CurrentUser() user: User, @Query("code") code: string) {
-    check(Boolean(code?.trim()), "Scan code is required.");
+    check(typeof code === "string" && Boolean(code.trim()), "Scan code is required.");
     return this.db.readSnapshot(async () => {
       const { organizationId } = await this.scope(user);
       const [history, skus, batches] = await Promise.all([
@@ -250,10 +266,11 @@ export class WmsAdvancedController {
     @Query("sku") sku: string,
     @Query("qty") qtyRaw: string,
   ) {
+    check(typeof warehouseCode === "string" && typeof sku === "string" && !!sku.trim(), "Choose a warehouse and SKU.");
     const qty = Number(qtyRaw);
     check(Number.isSafeInteger(qty) && qty > 0, "Quantity must be a positive integer.");
     return this.db.readSnapshot(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       const [history, batches] = await Promise.all([
         this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } }),
         this.db.findMany("inventoryBatches", { organizationId }),
@@ -261,6 +278,8 @@ export class WmsAdvancedController {
       const state = reconstructWmsState(history);
       const wh = state.warehouseMap.get(norm(warehouseCode));
       if (!wh) throw new NotFoundException(`Warehouse ${warehouseCode} not found.`);
+      allow(state,{email:user.email,finance},wh.code,"canPick");
+      check(wh.active,"Warehouse inactive.");
       const batchMeta = new Map<string, { expiryDate?: string; receivedAt?: string }>();
       for (const b of batches) {
         batchMeta.set(`${norm(b.internalSku)}|${norm(b.batchNumber)}`, {
@@ -272,7 +291,7 @@ export class WmsAdvancedController {
         const k = `${m.sku}|${m.batchNumber}`;
         const prev = batchMeta.get(k) ?? {};
         batchMeta.set(k, {
-          expiryDate: m.expiryDate || prev.expiryDate,
+          expiryDate: [m.expiryDate,prev.expiryDate].filter(Boolean).sort()[0],
           receivedAt: prev.receivedAt || m.at,
         });
       }
@@ -306,6 +325,7 @@ export class WmsAdvancedController {
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
       const code = norm(parsed.data.code);
+      checkLayout(state,code,parsed.data.active,parsed.data.maxCapacityUnits);
       const existing = state.warehouseMap.get(code);
       const nowIso = new Date().toISOString();
       const warehouse: WarehouseRecord = {
@@ -336,6 +356,8 @@ export class WmsAdvancedController {
       check(state.warehouseMap.has(whCode), `Create warehouse ${whCode} first.`);
       const locationCode = makeLocationCode(whCode, parsed.data.zone, parsed.data.rack, parsed.data.shelf, parsed.data.bin);
       const existing = state.binMap.get(locationCode);
+      checkLayout(state,whCode,parsed.data.active,parsed.data.capacityUnits,locationCode);
+      check(!state.bins.some(b=>b.locationCode!==locationCode && b.barcode===makeBinBarcode(locationCode)),"Barcode collision. Use a different bin code.");
       const bin: BinLocationRecord = {
         locationCode,
         warehouseCode: whCode,
@@ -401,63 +423,9 @@ export class WmsAdvancedController {
         this.db.findMany("skus", { organizationId }),
       ]);
       const state = reconstructWmsState(history);
-      if (input.clientOpId && state.appliedClientOps.has(input.clientOpId)) {
-        return { ok: true, duplicate: true, clientOpId: input.clientOpId };
-      }
-      const whCode = norm(input.warehouseCode);
-      const locCode = norm(input.locationCode);
-      const skuObj = skus.find((s) => norm(s.internalSku) === norm(input.sku));
-      check(state.warehouseMap.has(whCode), `Unknown warehouse ${whCode}.`);
-      const binObj = state.binMap.get(locCode);
-      check(binObj, `Unknown bin location ${locCode}.`);
-      check(skuObj, `Unknown SKU ${input.sku}.`);
-      // Enforce warehouse-level user permissions for ops when configured
-      if (!finance) {
-        const perm = state.permissions.find(
-          (p) => p.warehouseCode === whCode && p.userEmail.toLowerCase() === user.email.toLowerCase(),
-        );
-        if (perm) {
-          if (["GOODS_RECEIPT", "PUTAWAY", "RETURN_IN"].includes(input.type) && !perm.canReceive) {
-            throw new ForbiddenException(`Receiving permission denied at warehouse ${whCode}.`);
-          }
-          if (["RESERVE", "PICK"].includes(input.type) && !perm.canPick) {
-            throw new ForbiddenException(`Picking permission denied at warehouse ${whCode}.`);
-          }
-          if (input.type === "PACK_VERIFY" && !perm.canPack) {
-            throw new ForbiddenException(`Packing permission denied at warehouse ${whCode}.`);
-          }
-          if (input.type === "DISPATCH_VERIFY" && !perm.canDispatch) {
-            throw new ForbiddenException(`Dispatch permission denied at warehouse ${whCode}.`);
-          }
-        }
-      }
-      // Enforce storage capacity on incoming physical stock
-      if (["GOODS_RECEIPT", "RETURN_IN"].includes(input.type)) {
-        assertBinCapacity(state.balances, binObj, input.qty);
-      }
-      if (["RESERVE", "PICK", "PACK_VERIFY", "DISPATCH_VERIFY"].includes(input.type)) {
-        check(
-          !state.recallMap.get(`${norm(skuObj.internalSku)}|${norm(input.batchNumber)}`)?.active,
-          `Batch ${input.batchNumber} is under active RECALL hold and cannot be allocated or dispatched.`,
-        );
-      }
-      const dir = DEFAULT_BUCKETS_FOR_MOVEMENT[input.type];
-      const nextSeq = state.movementsChrono.length + 1;
-      const movement = applyMovementToBalances(state.balances, nextSeq, {
-        type: input.type,
-        warehouseCode: whCode,
-        locationCode: locCode,
-        sku: skuObj.internalSku,
-        batchNumber: input.batchNumber,
-        expiryDate: input.expiryDate,
-        qty: input.qty,
-        bucketFrom: dir.from,
-        bucketTo: dir.to,
-        ref: input.ref,
-        actor: user.email,
-        clientOpId: input.clientOpId,
-        note: input.note,
-      });
+      const lots=await this.db.findMany("inventoryBatches",{organizationId});
+      const movement=move(state,{email:user.email,finance},new Set(skus.map(s=>norm(s.internalSku))),lots,input);
+      if (!movement) return {ok:true,duplicate:true,clientOpId:input.clientOpId};
       await this.appendEvents(user, history, [{ kind: "wmsMovement", movement }]);
       return { ok: true, duplicate: false, movement };
     });
@@ -480,17 +448,9 @@ export class WmsAdvancedController {
       const locCode = norm(input.locationCode);
       const skuKey = norm(input.sku);
       const batchKey = norm(input.batchNumber);
-      check(state.binMap.has(locCode), `Unknown bin location ${locCode}.`);
-      if (!finance) {
-        const perm = state.permissions.find(
-          (p) => p.warehouseCode === whCode && p.userEmail.toLowerCase() === user.email.toLowerCase(),
-        );
-        if (perm && !perm.canAdjust) {
-          throw new ForbiddenException(`Cycle count / adjustment permission denied at warehouse ${whCode}.`);
-        }
-      }
-      const bal = state.balances.get(balanceKey(whCode, locCode, skuKey, batchKey)) ?? emptyBuckets();
-      const systemQty = bal[input.bucket];
+      allow(state,{email:user.email,finance},whCode,"canAdjust");
+      check((await this.db.findMany("skus",{organizationId})).some(s=>norm(s.internalSku)===skuKey),"Unknown SKU.");
+      const systemQty=stockCount(state,whCode,locCode,skuKey,batchKey,input.bucket);
       const variance = input.countedQty - systemQty;
       const nowIso = new Date().toISOString();
       const events: WmsAdvancedEvent[] = [
@@ -526,6 +486,7 @@ export class WmsAdvancedController {
           batchNumber: batchKey,
           bucket: input.bucket,
           qtyDelta: variance,
+          expectedQty: systemQty, requesterId: user.id,
           reason: `${input.auditType}: system ${systemQty} vs counted ${input.countedQty} — ${input.reason}`,
           auditType: input.auditType,
           status: "PENDING_APPROVAL",
@@ -547,12 +508,16 @@ export class WmsAdvancedController {
     const parsed = AdjustmentRequestSchema.safeParse(raw);
     check(parsed.success, "Check warehouse, location, SKU, batch, non-zero delta and reason.");
     return this.db.runTransaction(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
       const locCode = norm(parsed.data.locationCode);
-      check(state.binMap.has(locCode), `Unknown bin location ${locCode}.`);
+      const wh=norm(parsed.data.warehouseCode);
+      allow(state,{email:user.email,finance},wh,"canAdjust");
+      check((await this.db.findMany("skus",{organizationId})).some(s=>norm(s.internalSku)===norm(parsed.data.sku)),"Unknown SKU.");
+      const expectedQty=stockCount(state,wh,locCode,parsed.data.sku,parsed.data.batchNumber,parsed.data.bucket);
+      check(expectedQty+parsed.data.qtyDelta>=0,"Adjustment exceeds stock.");
       const adjustment: AdjustmentRequestRecord = {
         id: `adj_${randomUUID().slice(0, 10)}`,
         warehouseCode: norm(parsed.data.warehouseCode),
@@ -560,7 +525,7 @@ export class WmsAdvancedController {
         sku: norm(parsed.data.sku),
         batchNumber: norm(parsed.data.batchNumber),
         bucket: parsed.data.bucket,
-        qtyDelta: parsed.data.qtyDelta,
+        qtyDelta: parsed.data.qtyDelta, expectedQty, requesterId:user.id,
         reason: parsed.data.reason,
         auditType: parsed.data.auditType,
         status: "PENDING_APPROVAL",
@@ -589,10 +554,11 @@ export class WmsAdvancedController {
       if (!adj) throw new NotFoundException("Adjustment request not found.");
       check(adj.status === "PENDING_APPROVAL", "Adjustment already decided.");
       check(
-        adj.requestedBy.toLowerCase() !== user.email.toLowerCase(),
+        adj.requesterId !== user.id && adj.requestedBy.toLowerCase() !== user.email.toLowerCase(),
         "Maker-Checker: requester cannot approve or reject their own stock adjustment.",
       );
       const nowIso = new Date().toISOString();
+      allow(state,{email:user.email,finance:true},adj.warehouseCode,"canApproveAdjustment");
       const updated: AdjustmentRequestRecord = {
         ...adj,
         status: parsed.data.decision,
@@ -602,6 +568,15 @@ export class WmsAdvancedController {
       };
       const events: WmsAdvancedEvent[] = [{ kind: "wmsAdjustment", adjustment: updated }];
       if (parsed.data.decision === "APPROVED") {
+        const current=stockCount(state,adj.warehouseCode,adj.locationCode,adj.sku,adj.batchNumber,adj.bucket);
+        check(current===adj.expectedQty,"Balance changed or count predates tracking. Reject and recount.");
+        if(adj.qtyDelta>0){
+          capacity(state,adj.warehouseCode,adj.locationCode,adj.qtyDelta);
+          if(adj.bucket==="available"){
+            const lots=await this.db.findMany("inventoryBatches",{organizationId});
+            saleable(state,adj.sku,adj.batchNumber,lotExpiry(state,lots,adj.sku,adj.batchNumber));
+          }
+        }
         const movement = applyMovementToBalances(state.balances, state.movementsChrono.length + 1, {
           type: "ADJUSTMENT",
           warehouseCode: adj.warehouseCode,
@@ -630,7 +605,7 @@ export class WmsAdvancedController {
     const parsed = TransferCreateSchema.safeParse(raw);
     check(parsed.success, "Check source, destination, SKU, batch, qty and ref.");
     return this.db.runTransaction(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
@@ -638,7 +613,14 @@ export class WmsAdvancedController {
       const toWh = norm(parsed.data.toWarehouse);
       const fromLoc = norm(parsed.data.fromLocation);
       const toLoc = norm(parsed.data.toLocation);
-      check(state.binMap.has(fromLoc) && state.binMap.has(toLoc), "Both source and destination bins must exist.");
+      allow(state,{email:user.email,finance},fromWh,"canDispatch");
+      location(state,fromWh,fromLoc);
+      const destination=location(state,toWh,toLoc);
+      check(!["QUARANTINE","RETURNS"].includes(destination.zoneType),"Transfer to a saleable storage bin.");
+      const lots=await this.db.findMany("inventoryBatches",{organizationId});
+      const expiryDate=lotExpiry(state,lots,norm(parsed.data.sku),norm(parsed.data.batchNumber),parsed.data.expiryDate);
+      saleable(state,norm(parsed.data.sku),norm(parsed.data.batchNumber),expiryDate);
+      check(!state.transfers.some(t=>t.fromWarehouse===fromWh&&t.ref===parsed.data.ref&&t.sku===norm(parsed.data.sku)&&t.batchNumber===norm(parsed.data.batchNumber)&&t.fromLocation===fromLoc),"Transfer already submitted for this reference.");
       check(fromLoc !== toLoc, "Source and destination bins must differ.");
       const nowIso = new Date().toISOString();
       const transfer: WarehouseTransferRecord = {
@@ -649,7 +631,7 @@ export class WmsAdvancedController {
         toLocation: toLoc,
         sku: norm(parsed.data.sku),
         batchNumber: norm(parsed.data.batchNumber),
-        ...(parsed.data.expiryDate ? { expiryDate: parsed.data.expiryDate } : {}),
+        expiryDate,
         qty: parsed.data.qty,
         status: "IN_TRANSIT",
         ref: parsed.data.ref,
@@ -684,15 +666,16 @@ export class WmsAdvancedController {
   @ApiOkResponse({ description: "Transfer received and available balance incremented." })
   async receiveTransfer(@CurrentUser() user: User, @Param("id") id: string) {
     return this.db.runTransaction(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
       const trf = state.transfers.find((t) => t.id === id);
       if (!trf) throw new NotFoundException("Transfer not found.");
       check(trf.status === "IN_TRANSIT", "Transfer is not in transit.");
-      const toBin = state.binMap.get(trf.toLocation);
-      if (toBin) assertBinCapacity(state.balances, toBin, trf.qty);
+      allow(state,{email:user.email,finance},trf.toWarehouse,"canReceive");
+      capacity(state,trf.toWarehouse,trf.toLocation,trf.qty);
+      const hold = state.recallMap.get(trf.sku+"|"+trf.batchNumber)?.active || (trf.expiryDate && trf.expiryDate<=today());
 
       const movClear = applyMovementToBalances(state.balances, state.movementsChrono.length + 1, {
         type: "TRANSFER_IN",
@@ -715,7 +698,7 @@ export class WmsAdvancedController {
         expiryDate: trf.expiryDate,
         qty: trf.qty,
         bucketFrom: "EXTERNAL",
-        bucketTo: "available",
+        bucketTo: hold?"quarantined":"available",
         ref: `TRF-RCV:${trf.id}`,
         actor: user.email,
         note: `Received from ${trf.fromLocation}`,
@@ -740,13 +723,16 @@ export class WmsAdvancedController {
   @ApiOkResponse({ description: "Transfer cancelled and stock restored." })
   async cancelTransfer(@CurrentUser() user: User, @Param("id") id: string) {
     return this.db.runTransaction(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
       const state = reconstructWmsState(history);
       const trf = state.transfers.find((t) => t.id === id);
       if (!trf) throw new NotFoundException("Transfer not found.");
       check(trf.status === "IN_TRANSIT", "Only in-transit transfers can be cancelled.");
+      allow(state,{email:user.email,finance},trf.fromWarehouse,"canDispatch");
+      capacity(state,trf.fromWarehouse,trf.fromLocation,trf.qty);
+      const hold = state.recallMap.get(trf.sku+"|"+trf.batchNumber)?.active || (trf.expiryDate && trf.expiryDate<=today());
       const movRestore = applyMovementToBalances(state.balances, state.movementsChrono.length + 1, {
         type: "TRANSFER_IN",
         warehouseCode: trf.fromWarehouse,
@@ -756,10 +742,10 @@ export class WmsAdvancedController {
         expiryDate: trf.expiryDate,
         qty: trf.qty,
         bucketFrom: "inTransit",
-        bucketTo: "available",
+        bucketTo: hold?"quarantined":"available",
         ref: `TRF-CANCEL:${trf.id}`,
         actor: user.email,
-        note: "Transfer cancelled; restored to source available stock.",
+        note: "Transfer cancelled and restored to source.",
       });
       const updated: WarehouseTransferRecord = {
         ...trf,
@@ -787,6 +773,7 @@ export class WmsAdvancedController {
       const { organizationId } = await this.scope(user, true);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } });
+      check((await this.db.findMany("skus",{organizationId})).some(s=>norm(s.internalSku)===norm(parsed.data.sku)),"Unknown SKU.");
       const recall = {
         sku: norm(parsed.data.sku),
         batchNumber: norm(parsed.data.batchNumber),
@@ -808,7 +795,7 @@ export class WmsAdvancedController {
     const parsed = OfflineSyncSchema.safeParse(raw);
     check(parsed.success, "Provide 1–50 offline operations, each with a clientOpId.");
     return this.db.runTransaction(async () => {
-      const { organizationId } = await this.scope(user);
+      const { organizationId, finance } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const [history, skus] = await Promise.all([
         this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } }),
@@ -818,45 +805,15 @@ export class WmsAdvancedController {
       const skuSet = new Set(skus.map((s) => norm(s.internalSku)));
       const events: WmsAdvancedEvent[] = [];
       const results: Array<{ clientOpId: string; status: "APPLIED" | "DUPLICATE_SKIPPED" | "CONFLICT"; message: string }> = [];
-      let nextSeq = state.movementsChrono.length;
-
+      const lots = await this.db.findMany("inventoryBatches",{organizationId});
+      const stale=parsed.data.expectedVersion!==undefined&&parsed.data.expectedVersion!==state.version;
       for (const op of parsed.data.operations) {
-        if (state.appliedClientOps.has(op.clientOpId)) {
-          results.push({ clientOpId: op.clientOpId, status: "DUPLICATE_SKIPPED", message: "Already applied earlier." });
-          continue;
-        }
         try {
-          const whCode = norm(op.warehouseCode);
-          const locCode = norm(op.locationCode);
-          const skuKey = norm(op.sku);
-          check(state.warehouseMap.has(whCode), `Unknown warehouse ${whCode}.`);
-          const binObj = state.binMap.get(locCode);
-          check(binObj, `Unknown bin ${locCode}.`);
-          check(skuSet.has(skuKey), `Unknown SKU ${skuKey}.`);
-          if (["GOODS_RECEIPT", "RETURN_IN"].includes(op.type)) {
-            assertBinCapacity(state.balances, binObj, op.qty);
+          const movement=move(state,{email:user.email,finance},skuSet,lots,op,stale);
+          if(!movement){
+            results.push({clientOpId:op.clientOpId,status:"DUPLICATE_SKIPPED",message:"Already applied."});
+            continue;
           }
-          if (["RESERVE", "PICK", "PACK_VERIFY", "DISPATCH_VERIFY"].includes(op.type)) {
-            check(!state.recallMap.get(`${skuKey}|${norm(op.batchNumber)}`)?.active, `Batch ${op.batchNumber} recalled.`);
-          }
-          const dir = DEFAULT_BUCKETS_FOR_MOVEMENT[op.type];
-          const movement = applyMovementToBalances(state.balances, nextSeq + 1, {
-            type: op.type,
-            warehouseCode: whCode,
-            locationCode: locCode,
-            sku: skuKey,
-            batchNumber: op.batchNumber,
-            expiryDate: op.expiryDate,
-            qty: op.qty,
-            bucketFrom: dir.from,
-            bucketTo: dir.to,
-            ref: op.ref,
-            actor: user.email,
-            clientOpId: op.clientOpId,
-            note: op.note,
-          });
-          nextSeq += 1;
-          state.appliedClientOps.add(op.clientOpId);
           events.push({ kind: "wmsMovement", movement });
           results.push({ clientOpId: op.clientOpId, status: "APPLIED", message: `Recorded seq #${movement.seq}` });
         } catch (err) {
@@ -895,7 +852,7 @@ export class WmsAdvancedController {
         this.db.findMany("skus", { organizationId }),
         this.db.findMany("inventoryBatches", { organizationId }),
       ]);
-      const snap = this.buildSnapshot(history, skus, batches, finance);
+      const snap = this.buildSnapshot(history, skus, batches, finance, true);
       return buildWmsExportCsv(resolved, snap);
     });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

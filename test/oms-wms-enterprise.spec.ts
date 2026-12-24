@@ -355,6 +355,10 @@ describe("PLAN 41 (Enterprise OMS) & PLAN 42 (Advanced WMS)", () => {
     const ean = "4006381333931";
     const inspect = { kind: "inspect", asn, scans: [{ lot: "lot41", batch: "B41", ean, mrp: "350", label: true }] };
     await act(inspect, 400);
+    const recall = {sku:"GRAN-500",batchNumber:"B41",reason:"Temperature inspection"};
+    await req("post",wms+"/recalls",founderAuth,recall).expect(201);
+    await act({kind:"pick",asn},400);
+    await req("post",wms+"/recalls",founderAuth,{...recall,active:false}).expect(201);
     await act({ kind: "pick", asn });
     await act({ kind: "pack", asn }, 400);
     await req("post", path + "/barcode-verify", opsAuth, { ean, batchNumber: "B41", qty: 4 }).expect(201);
@@ -430,8 +434,8 @@ describe("PLAN 41 (Enterprise OMS) & PLAN 42 (Advanced WMS)", () => {
     const locMum = binMum.body.bin.locationCode;
 
     // 2. Receive & putaway two batches with different expiry dates
-    const soon = "2027-02-01";
-    const later = "2027-09-01";
+    const soon = new Date(Date.now()+30*86400000).toISOString().slice(0,10);
+    const later = new Date(Date.now()+150*86400000).toISOString().slice(0,10);
     await req("post", `${wms}/execute`, opsAuth, {
       type: "GOODS_RECEIPT",
       warehouseCode: "WH-GGN",
@@ -696,5 +700,133 @@ describe("PLAN 41 (Enterprise OMS) & PLAN 42 (Advanced WMS)", () => {
       const csv = await req("get", `${wms}/export?type=${t}`, founderAuth).expect(200);
       expect(csv.headers["content-type"]).toContain("text/csv");
     }
+  });
+
+  const postWms = (route: string, payload: object, status=201, token=opsAuth) =>
+    req("post", wms + "/" + route,token,payload).expect(status);
+  const setup = async (code:string,cap=50) => {
+    const warehouse={code,name:"Warehouse "+code,city:"Delhi",pincode:"110001",maxCapacityUnits:cap};
+    await postWms("warehouses",warehouse,201,founderAuth);
+    const bin={warehouseCode:code,zone:"Z1",rack:"R1",shelf:"S1",bin:"B1",capacityUnits:100};
+    const result=await postWms("bins",bin,201,founderAuth);
+    const stock={warehouseCode:code,locationCode:result.body.bin.locationCode,sku:"GRAN-500",batchNumber:code+"-LOT",qty:10,ref:"DOC-"+code};
+    await postWms("execute",{...stock,type:"GOODS_RECEIPT"});
+    await postWms("execute",{...stock,type:"PUTAWAY"});
+    return {stock,bin,warehouse};
+  };
+  it("42.1 validates bin ownership, active status, aggregate capacity and user permissions across routes",async()=>{
+    const {stock,bin,warehouse}=await setup("DEPOT",12);
+    await postWms("warehouses",{...warehouse,maxCapacityUnits:9},400,founderAuth);
+    await postWms("bins",{...bin,active:false},400,founderAuth);
+    await postWms("bins",{...bin,rack:"R|9"},400,founderAuth);
+    const other=await setup("WEST");
+    await postWms("execute",{...stock,type:"GOODS_RECEIPT",qty:3},400);
+    await postWms("execute",{...stock,type:"GOODS_RECEIPT",locationCode:other.stock.locationCode},400);
+    await postWms("permissions",{warehouseCode:"DEPOT",userEmail:"ops41@pulseshelf.in",canPick:false,canAdjust:false,canDispatch:false},201,founderAuth);
+    const op={...stock,type:"RESERVE",clientOpId:"deny-reserve"};
+    await postWms("execute",op,403);
+    await postWms("adjustments",{...stock,qtyDelta:1,reason:"Add one unit"},403);
+    const sync=await postWms("sync",{operations:[op]});
+    expect(sync.body.conflicts).toBe(1);
+    await postWms("transfers",{...stock,fromWarehouse:"DEPOT",fromLocation:stock.locationCode,toWarehouse:"WEST",toLocation:other.stock.locationCode},403);
+    await req("get",wms+"/picklist?warehouseCode=DEPOT&sku=GRAN-500&qty=1",opsAuth).expect(403);
+    await req("get",wms+"/balances?from=2026-02-30").expect(400);
+    await req("get",wms+"/balances?from=2026-03-01&to=2026-01-01").expect(400);
+    await req("get",wms+"/picklist").expect(400);
+  });
+  it("42.2 enforces reference-specific partial picking, dispatch, release, returns and expiry",async()=>{
+    const {stock}=await setup("EAST");
+    const act=(type:string,qty:number,status=201,ref=stock.ref)=>postWms("execute",{...stock,type,qty,ref},status);
+    await act("RESERVE",10);
+    await act("DISPATCH_VERIFY",1,400);
+    await act("PICK",4);
+    await act("PICK",7,400);
+    await act("PACK_VERIFY",5,400);
+    await act("PACK_VERIFY",4);
+    await act("DISPATCH_VERIFY",4,400,"OTHER");
+    await act("DISPATCH_VERIFY",4);
+    await act("DELIVERY_CONFIRM",4);
+    await act("DELIVERY_CONFIRM",1,400);
+    await act("RELEASE",6);
+    await act("RETURN_IN",2);
+    await act("RETURN_INSPECT",2);
+    await act("PUTAWAY",2);
+    const lookup=await req("get",wms+"/scan?code=EAST-LOT").expect(200);
+    expect(lookup.body.stock[0]).toMatchObject({available:8,inTransit:0,reserved:0,returned:0});
+    const expired={...stock,batchNumber:"PAST",expiryDate:"2020-01-01"};
+    await postWms("execute",{...expired,type:"GOODS_RECEIPT"});
+    await postWms("execute",{...expired,type:"PUTAWAY"},400);
+    await postWms("execute",{...expired,type:"PUTAWAY",expiryDate:"2099-01-01"},400);
+    expect((await req("get",wms)).body.ledgerIntegrity.valid).toBe(true);
+  });
+  it("42.3 rejects stale counts, self-approval, overcapacity and recalled transfers",async()=>{
+    const {stock}=await setup("COUNT",11);
+    const dest=await setup("DEST");
+    const decision={decision:"APPROVED",note:"Reviewed count"};
+    const cc=await postWms("cycle-count",{...stock,countedQty:8,reason:"Count vs ledger"},201,founderAuth);
+    const path="adjustments/"+cc.body.adjustment.id+"/decision";
+    await postWms(path,decision,400,founderAuth);
+    await postWms("execute",{...stock,type:"RESERVE",qty:1});
+    await postWms(path,decision,400,caAuth);
+    await postWms(path,{...decision,decision:"REJECTED"},201,caAuth);
+    const adj=await postWms("adjustments",{...stock,qtyDelta:2,reason:"Broken seal"});
+    await postWms("adjustments/"+adj.body.adjustment.id+"/decision",decision,400,caAuth);
+    const transfer={...stock,qty:5,fromWarehouse:"COUNT",fromLocation:stock.locationCode,toWarehouse:"DEST",toLocation:dest.stock.locationCode};
+    const tr=await postWms("transfers",transfer);
+    await postWms("transfers",transfer,400);
+    await postWms("recalls",{...stock,reason:"Seal failure"},201,founderAuth);
+    await postWms("transfers",{...transfer,qty:1,ref:"NEWREF"},400);
+    await postWms("transfers/"+tr.body.transfer.id+"/receive",{});
+    const stockRows=(await req("get",wms+"/scan?code=COUNT-LOT")).body.stock;
+    expect(stockRows.find((r:{warehouse:string})=>r.warehouse==="DEST")).toMatchObject({available:0,quarantined:5});
+  });
+  it("42.4 applies concurrent submissions once and preserves conflicts during retries",async()=>{
+    const {stock}=await setup("SYNC");
+    const op={...stock,type:"RESERVE",qty:3,clientOpId:"sync-client-42"};
+    const version=(await req("get",wms)).body.version;
+    const res=await Promise.all([postWms("execute",op),postWms("execute",op)]);
+    expect(res.map(r=>r.body.duplicate).sort()).toEqual([false,true]);
+    await postWms("execute",{...op,qty:4},400);
+    const queued={...op,clientOpId:"sync-retry-42"};
+    const retry=await postWms("sync",{expectedVersion:version,operations:[op,queued]});
+    expect(retry.body).toMatchObject({duplicatesSkipped:1,applied:0,conflicts:1});
+    const conflict=await postWms("sync",{operations:[queued,{...queued,qty:6}]});
+    expect(conflict.body).toMatchObject({duplicatesSkipped:0,applied:1,conflicts:1});
+    expect((await req("get",wms+"/scan?code=SYNC-LOT")).body.stock[0].reserved).toBe(6);
+    const unsafe='=BAD,"quoted"';
+    await postWms("execute",{...op,ref:unsafe,clientOpId:"sync-export-42"});
+    const csv=await req("get",wms+"/export?type=ledger").expect(200);
+    expect(csv.text).toContain(`"'=BAD,""quoted"""`);
+    expect((await req("get",wms)).body.ledgerIntegrity.valid).toBe(true);
+  });
+
+  it("moves quarantined receipts between bins without changing warehouse occupancy or duplicating the balance",async()=>{
+    const {stock,bin}=await setup("PUT",15);
+    const receive=await postWms("bins",{...bin,bin:"QA",zoneType:"QUARANTINE"},201,founderAuth);
+    const receipt={...stock,qty:5,batchNumber:"PUT-NEW",locationCode:receive.body.bin.locationCode};
+    await postWms("execute",{...receipt,type:"GOODS_RECEIPT"});
+    await postWms("execute",{...receipt,type:"PUTAWAY"},400);
+    const put={...receipt,type:"PUTAWAY",destinationLocation:stock.locationCode,clientOpId:"putaway-42"};
+    await postWms("execute",put);
+    await postWms("execute",{...put,destinationLocation:receipt.locationCode},400);
+    const d=(await req("get",wms)).body;
+    expect(d.warehouses.find((w:{code:string})=>w.code==="PUT").usedUnits).toBe(15);
+    expect(d.ledgerIntegrity.valid).toBe(true);
+    const dest=d.balanceRows.find((r:{batchNumber:string;locationCode:string})=>r.batchNumber==="PUT-NEW"&&r.locationCode===stock.locationCode);
+    expect(dest).toMatchObject({available:5,pickable:5});
+  });
+  it("exports all ledger records even when the dashboard limits recent history",async()=>{
+    const {stock,bin}=await setup("AUDIT",1000);
+    await postWms("bins",{...bin,capacityUnits:1000},201,founderAuth);
+    for(let part=0;part<3;part++){
+      const operations=Array.from({length:50},(_,i)=>({...stock,type:"GOODS_RECEIPT",qty:1,clientOpId:"audit-"+part+"-"+i}));
+      expect((await postWms("sync",{operations})).body.applied).toBe(50);
+    }
+    const d=(await req("get",wms)).body;
+    expect(d.ledgerIntegrity.valid).toBe(true);
+    expect(d.movements).toHaveLength(150);
+    const csv=await req("get",wms+"/export?type=ledger").expect(200);
+    expect(csv.text.trim().split("\n")).toHaveLength(d.summary.movementsCount+1);
+    expect(csv.text).toContain("audit-0-0");
   });
 });

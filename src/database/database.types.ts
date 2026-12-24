@@ -1049,7 +1049,211 @@ export interface AiDecisionRecord {
   executedAt?: string;
 }
 
+export type GrowthProviderKind =
+  | "SELLER_PORTAL_UPLOAD"
+  | "INBOUND_EMAIL_FEED"
+  | "LICENSED_PARTNER_WEBHOOK"
+  | "NICHE_SANDBOX_DEMO";
+
+export interface GrowthKeywordWatchlistRecord {
+  id: string;
+  organizationId: string;
+  keyword: string;
+  normalizedKeyword: string;
+  niche?: "snacks" | "beauty" | "supplements" | "general";
+  targetPlatforms: QCommPlatform[];
+  targetCities: string[];
+  targetPinCodes: string[];
+  heroSkus: string[];
+  competitorBrands: string[];
+  fold1Cutoff: number;
+  rankDropThreshold: number;
+  estimatedDailyOrdersAtRank1: number;
+  heroUnitPricePaisa: number;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GrowthRankObservationRecord {
+  id: string;
+  organizationId: string;
+  dedupHash: string;
+  provider: GrowthProviderKind;
+  batchRef: string;
+  platform: QCommPlatform;
+  city: string;
+  pinCode: string;
+  keyword: string;
+  normalizedKeyword: string;
+  brandName: string;
+  isOwnBrand: boolean;
+  skuCode: string;
+  productTitle: string;
+  organicRank: number | null;
+  sponsoredRank: number | null;
+  slotPosition: number;
+  slotType: "ORGANIC" | "SPONSORED";
+  inStock: boolean;
+  mrpPaisa: number;
+  sellingPricePaisa: number;
+  observedAt: string;
+  createdAt: string;
+}
+
+export interface GrowthPriceObservationRecord {
+  id: string;
+  organizationId: string;
+  dedupHash: string;
+  provider: GrowthProviderKind;
+  batchRef: string;
+  platform: QCommPlatform;
+  city: string;
+  pinCode: string;
+  skuCode: string;
+  brandName: string;
+  isOwnBrand: boolean;
+  matchedOwnSku?: string;
+  productTitle: string;
+  packSizeValue: number;
+  packSizeUnit: "g" | "ml" | "unit";
+  mrpPaisa: number;
+  sellingPricePaisa: number;
+  discountPaisa: number;
+  discountPct: number;
+  effectivePer100Paisa: number;
+  promoTag: string;
+  inStock: boolean;
+  observedAt: string;
+  createdAt: string;
+}
+
+export type GrowthAdPlatform = "Blinkit" | "Zepto" | "Instamart" | "BigBasket";
+
+export type GrowthAdSourceKind =
+  | "PORTAL_CSV_XLSX"
+  | "INBOUND_EMAIL_SYNC"
+  | "DEMO_SANDBOX_SEED";
+
+export interface GrowthAdUploadBatchRecord {
+  id: string;
+  organizationId: string;
+  fileHash: string;
+  fileName: string;
+  sourceKind: GrowthAdSourceKind;
+  detectedPlatform: GrowthAdPlatform | "MULTI";
+  parsedRowsCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedUnchangedCount: number;
+  uploadedByUserId: string;
+  createdAt: string;
+}
+
+export interface GrowthAdPerformanceRecord {
+  id: string;
+  organizationId: string;
+  lineHash: string;
+  lastFileHash: string;
+  sourceKind: GrowthAdSourceKind;
+  platform: GrowthAdPlatform;
+  campaignName: string;
+  adGroupName: string;
+  keyword: string;
+  normalizedKeyword: string;
+  skuCode: string;
+  productTitle: string;
+  city: string;
+  date: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  spendPaise: number;
+  directSalesPaise: number;
+  indirectSalesPaise: number;
+  totalSalesPaise: number;
+  roas: number;
+  acos: number;
+  cpcPaise: number;
+  orders: number;
+  dailyBudgetPaise: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type GrowthAdActionType =
+  | "PAUSE_OOS_BLEED"
+  | "CUT_BLEEDING_KEYWORD"
+  | "SCALE_WINNER"
+  | "DEFEND_SHELF_RANK"
+  | "TRIM_CANNIBALIZATION";
+
+export type GrowthAdActionStatus = "OPEN" | "APPROVED" | "APPLIED" | "DISMISSED";
+
+export type GrowthAdDataConfidence = "COLD_START" | "INDICATIVE" | "CALIBRATED";
+
+export interface GrowthAdActionRecord {
+  id: string;
+  organizationId: string;
+  actionKey: string;
+  actionType: GrowthAdActionType;
+  status: GrowthAdActionStatus;
+  platform: GrowthAdPlatform;
+  city: string;
+  campaignName: string;
+  adGroupName: string;
+  keyword: string;
+  skuCode: string;
+  headline: string;
+  recommendedConsoleStep: string;
+  currentDailySpendPaise: number;
+  recommendedDailyBudgetPaise: number;
+  recommendedBidDeltaPct: number;
+  dailyBurnSavedPaise: number;
+  estimatedMonthlyImpactPaise: number;
+  currentRoas: number;
+  currentAcos: number;
+  breakevenAcosPct: number | null;
+  oosSharePct: number;
+  inStockSharePct: number;
+  organicRank: number | null;
+  sponsoredRank: number | null;
+  competitorSponsoredCount: number;
+  observedDaysCount: number;
+  observedClicksCount: number;
+  dataConfidence: GrowthAdDataConfidence;
+  exactFormulaExplanation: string;
+  maskedFormulaExplanation: string;
+  decisionNote?: string;
+  decidedByUserId?: string;
+  decidedByEmail?: string;
+  decidedAt?: string;
+  appliedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GrowthManagedAdsConfigRecord {
+  id: string;
+  organizationId: string;
+  enabled: boolean;
+  feePercentage: number;
+  monthlyAdBudgetPaise: number;
+  targetRoas: number;
+  accountManager: string;
+  updatedByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DatabaseSchema {
+  growthAdUploads: GrowthAdUploadBatchRecord[];
+  growthAdRecords: GrowthAdPerformanceRecord[];
+  growthAdActions: GrowthAdActionRecord[];
+  growthManagedAdsConfigs: GrowthManagedAdsConfigRecord[];
+  growthKeywords: GrowthKeywordWatchlistRecord[];
+  growthRankObservations: GrowthRankObservationRecord[];
+  growthPriceObservations: GrowthPriceObservationRecord[];
   aiDecisions: AiDecisionRecord[];
   financialChecks:import("../modules/auth/assurance.service").CheckRun[];
   platformEvents: import("../modules/auth/platform").PlatformEvent[];
