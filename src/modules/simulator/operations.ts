@@ -149,6 +149,7 @@ type Payload =
   | import("./stockout-automation").StockoutAutomationEvent
   | import("./store-intelligence").StoreChange
   | import("./pin-intelligence").PinChange
+  | import("./availability-forecast").AvailabilityDemand
   | import("./shipping.controller").CarrierUpdate
   | { kind: "posting"; ids: string[] }
   | Exclude<Command, { csv: string } | OrderPosting>

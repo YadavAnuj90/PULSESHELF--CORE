@@ -1,3 +1,4 @@
+import { ShelfCommandSchema, type ShelfCommand } from "./shelf-actions";
 import {
   BadRequestException,
   Body,
@@ -195,6 +196,19 @@ export class GrowthIntelligenceController {
     return this.growth.seedNicheDemo(user, dto);
   }
 
+  @Post("search-rank/actions")
+  @Roles("founder", "ca", "ops")
+  @ApiOperation({ summary: "Assign, apply, measure or dismiss a search visibility action" })
+  @ApiZodBody(ShelfCommandSchema)
+  @ApiOkResponse({ description: "Saved action revision." })
+  @ApiValidationError()
+  changeShelfAction(
+    @CurrentUser() user: User,
+    @Body(new ZodValidationPipe(ShelfCommandSchema)) cmd: ShelfCommand,
+  ) {
+    return this.growth.changeShelfAction(user, cmd);
+  }
+
   @Get("search-rank")
   @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
@@ -204,14 +218,18 @@ export class GrowthIntelligenceController {
   @ApiQuery({ name: "platform", required: false })
   @ApiQuery({ name: "city", required: false })
   @ApiQuery({ name: "keyword", required: false })
+  @ApiQuery({ name: "pin", required: false })
+  @ApiQuery({ name: "category", required: false })
   @ApiOkResponse({ description: "Share of Shelf and Search Rank executive dashboard payload." })
   getSearchRank(
     @CurrentUser() user: User,
     @Query("platform") platform?: string,
     @Query("city") city?: string,
     @Query("keyword") keyword?: string,
+    @Query("pin") pin?: string,
+    @Query("category") category?: string,
   ) {
-    return this.growth.getSearchRankDashboard(user, { platform, city, keyword });
+    return this.growth.getSearchRankDashboard(user, { platform, city, keyword, pin, category });
   }
 
   @Get("pricing")
@@ -260,6 +278,8 @@ export class GrowthIntelligenceController {
   @ApiQuery({ name: "platform", required: false })
   @ApiQuery({ name: "city", required: false })
   @ApiQuery({ name: "keyword", required: false })
+  @ApiQuery({ name: "pin", required: false })
+  @ApiQuery({ name: "category", required: false })
   @ApiQuery({ name: "sku", required: false })
   @ApiProduces("text/csv")
   @ApiOkResponse({ description: "Formula-injection-safe CSV stream." })
@@ -270,6 +290,8 @@ export class GrowthIntelligenceController {
     @Query("platform") platform?: string,
     @Query("city") city?: string,
     @Query("keyword") keyword?: string,
+    @Query("pin") pin?: string,
+    @Query("category") category?: string,
     @Query("sku") sku?: string,
   ) {
     const resolved = type === "pricing" ? "pricing" : "search-rank";
@@ -277,6 +299,8 @@ export class GrowthIntelligenceController {
       platform,
       city,
       keyword,
+      pin,
+      category,
       sku,
     });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

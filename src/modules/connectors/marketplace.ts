@@ -41,6 +41,7 @@ export type FeedRun = {
     message: string;
     lines: Line[];
     digest?: string;
+    sourceKey?: string;
     cursor?: string;
     orders?: number;
     updates?: number;
@@ -112,7 +113,9 @@ export function parseFeed(csv: string) {
       msg + "use a past ISO timestamp with offset",
     );
     check(
-      ["", "UNKNOWN", "IN_STOCK", "LOW_STOCK", "OOS", "DELISTED", "NON_SERVICEABLE"].includes(status),
+      ["", "UNKNOWN", "IN_STOCK", "LOW_STOCK", "OOS", "DELISTED", "NON_SERVICEABLE"].includes(
+        status,
+      ),
       msg + "unknown availability status",
     );
     check((!status || pin || store) && (status || po || p || m), msg + "missing data or location");
@@ -121,7 +124,8 @@ export function parseFeed(csv: string) {
       msg + "invalid stock or ETA",
     );
     check(
-      !q || (["OOS", "IN_STOCK", "LOW_STOCK"].includes(status) && (+q === 0) === (status === "OOS")),
+      !q ||
+        (["OOS", "IN_STOCK", "LOW_STOCK"].includes(status) && (+q === 0) === (status === "OOS")),
       msg + "stock conflicts with availability",
     );
     const money = (v: string) => {
@@ -180,7 +184,8 @@ export function identityIndex(skus: SkuMaster[], history: FeedRun[]) {
   }
   for (const r of history) {
     const b = r.payload.binding;
-    if (b && !bindings.has(r.platform + ":" + b.listing)) bindings.set(r.platform + ":" + b.listing, b);
+    if (b && !bindings.has(r.platform + ":" + b.listing))
+      bindings.set(r.platform + ":" + b.listing, b);
   }
   const tokens = (v: string) =>
     v
@@ -214,7 +219,7 @@ export function identityIndex(skus: SkuMaster[], history: FeedRun[]) {
     return s;
   };
 }
-const grant = z.object({
+export const grant = z.object({
   url: z
     .string()
     .url()
@@ -248,7 +253,11 @@ export class RateLimit extends ServiceUnavailableException {
     super("Source rate limit reached. Retry after " + new Date(retryAt).toISOString());
   }
 }
-export async function pull(g: z.infer<typeof grant>, platform: QCommPlatform, cursor?: string) {
+export async function fetchFeed(
+  g: Pick<z.infer<typeof grant>, "url" | "token">,
+  platform: QCommPlatform,
+  cursor?: string,
+) {
   const url = new URL(g.url);
   url.searchParams.set("platform", platform);
   if (cursor) url.searchParams.set("cursor", cursor);
@@ -281,46 +290,7 @@ export async function pull(g: z.infer<typeof grant>, platform: QCommPlatform, cu
         chunks.push(Buffer.from(value));
       }
       const body = Buffer.concat(chunks).toString("utf8");
-      if (r.headers.get("content-type")?.includes("text/csv")) return { csv: body, cursor: undefined };
-      const response = z
-        .object({
-          platform: platformSchema,
-          rows: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null()]))).max(500),
-          cursor: z.string().max(512).optional(),
-        })
-        .safeParse(JSON.parse(body));
-      check(
-        response.success && response.data.platform === platform,
-        "Unexpected feed format or marketplace",
-      );
-      const { cursor: next } = response.data;
-      const rows = response.data.rows.map((input) => {
-        const mapped: Record<string, string | number | null> = Object.create(null);
-        for (const [key, value] of Object.entries(input)) {
-          const k = g.fields && Object.hasOwn(g.fields, key) ? g.fields[key] : key;
-          check(
-            columns.includes(k) && !Object.hasOwn(mapped, k),
-            "Unexpected or duplicate source field",
-          );
-          mapped[k] =
-            k === "status" && g.statuses && Object.hasOwn(g.statuses, String(value))
-              ? g.statuses[String(value)]
-              : value;
-        }
-        return mapped;
-      });
-      check(
-        rows.every((row) => Object.keys(row).every((c) => columns.includes(c))),
-        "Unexpected feed column",
-      );
-      check(rows.length || cursor, "Empty initial feed");
-      check(next !== "" && (!rows.length || !cursor || next !== cursor), "Invalid incremental cursor");
-      return {
-        csv: rows.length
-          ? Papa.unparse({ fields: columns, data: rows.map((row) => columns.map((c) => row[c] ?? "")) })
-          : "",
-        cursor: next ?? cursor,
-      };
+      return { body, csv: r.headers.get("content-type")?.includes("text/csv") === true };
     } catch (e) {
       if (e instanceof RateLimit || e instanceof BadRequestException) throw e;
       if (i === 2)
@@ -331,4 +301,79 @@ export async function pull(g: z.infer<typeof grant>, platform: QCommPlatform, cu
     }
   }
   throw new ServiceUnavailableException();
+}
+
+export async function pull(g: z.infer<typeof grant>, platform: QCommPlatform, cursor?: string) {
+  const pages: Record<string, string | number | null>[] = [];
+  const seen = new Set<string>();
+  for (let page = 0; page < 10; page++) {
+    const result = await fetchFeed(g, platform, cursor);
+    if (result.csv) {
+      check(!page && result.body.trim(), "Expected a non-empty stock report");
+      return { csv: result.body, cursor: undefined };
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(result.body);
+    } catch {
+      throw new BadRequestException("Malformed stock feed JSON");
+    }
+    const response = z
+      .object({
+        platform: platformSchema,
+        rows: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null()]))).max(500),
+        cursor: z.string().max(512).optional(),
+        hasMore: z.boolean().optional(),
+      })
+      .safeParse(json);
+    check(
+      response.success && response.data.platform === platform,
+      "Unexpected feed format or marketplace",
+    );
+    const { cursor: next } = response.data;
+    const rows = response.data.rows.map((input) => {
+      const mapped: Record<string, string | number | null> = Object.create(null);
+      for (const [key, value] of Object.entries(input)) {
+        const k = g.fields && Object.hasOwn(g.fields, key) ? g.fields[key] : key;
+        check(
+          columns.includes(k) && !Object.hasOwn(mapped, k),
+          "Unexpected or duplicate source field",
+        );
+        mapped[k] =
+          k === "status" && g.statuses && Object.hasOwn(g.statuses, String(value))
+            ? g.statuses[String(value)]
+            : value;
+      }
+      return mapped;
+    });
+    check(
+      rows.every((row) => Object.keys(row).every((c) => columns.includes(c))),
+      "Unexpected feed column",
+    );
+    check(rows.length || cursor, "Empty initial feed");
+    check(
+      next !== "" && (!rows.length || !cursor || next !== cursor),
+      "Invalid incremental cursor",
+    );
+
+    pages.push(...rows);
+    check(pages.length <= 500, "Limit each stock sync to 500 rows");
+    check(!next || !seen.has(next), "Repeated page cursor");
+    if (!response.data.hasMore) {
+      // Preserve the source units until the existing importer parses the combined page.
+      return {
+        csv: pages.length
+          ? Papa.unparse({
+              fields: columns,
+              data: pages.map((row) => columns.map((c) => row[c] ?? "")),
+            })
+          : "",
+        cursor: next ?? cursor,
+      };
+    }
+    check(next && next !== cursor && rows.length, "Missing next page");
+    if (cursor) seen.add(cursor);
+    cursor = next;
+  }
+  throw new BadRequestException("Too many stock feed pages");
 }

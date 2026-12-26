@@ -45,7 +45,7 @@ export const PartnerRankRowSchema = z.object({
   sponsoredRank: z.number().int().min(1).max(20).nullable().default(null),
   slotPosition: z.number().int().min(1).max(40),
   slotType: z.enum(["ORGANIC", "SPONSORED"]).default("ORGANIC"),
-  inStock: z.boolean().default(true),
+  inStock: z.boolean().optional(),
   mrpInr: z.number().min(0).max(500000),
   sellingPriceInr: z.number().min(0).max(500000),
   observedAt: z.string().datetime(),

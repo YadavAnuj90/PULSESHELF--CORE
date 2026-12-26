@@ -161,7 +161,7 @@ function buildRankRecord(params: {
   sponsoredRank: number | null;
   slotPosition: number;
   slotType: "ORGANIC" | "SPONSORED";
-  inStock: boolean;
+  inStock?: boolean;
   mrpInr: number | string;
   sellingPriceInr: number | string;
   observedAt: string;
@@ -229,7 +229,8 @@ function buildRankRecord(params: {
     sponsoredRank,
     slotPosition,
     slotType: params.slotType,
-    inStock: params.inStock,
+    stockKnown: params.inStock !== undefined,
+    inStock: params.inStock ?? true,
     mrpPaisa,
     sellingPricePaisa,
     observedAt,
@@ -467,7 +468,7 @@ export class SellerPortalUploadProvider implements GrowthObservationProvider<Sel
             sponsoredRank,
             slotPosition,
             slotType,
-            inStock,
+            inStock: ["true","1","yes","false","0","no","oos"].includes(inStockRaw) ? inStock : undefined,
             mrpInr: mrpStr,
             sellingPriceInr: spStr,
             observedAt,
@@ -632,7 +633,7 @@ export class NicheSandboxDemoProvider implements GrowthObservationProvider<DemoS
   ): Promise<NormalizedGrowthBatch> {
     const brand = input.ownBrandName?.trim() || ownBrandName || "PulseBrand";
     const batchRef = `demo_${input.niche}`;
-    const anchorMs = Math.floor(Date.now() / 86_400_000) * 86_400_000 + 6 * 3_600_000;
+    const anchorMs = Math.floor((Date.now() - 6 * 3_600_000) / 86_400_000) * 86_400_000 + 6 * 3_600_000;
     const nowIso = new Date(anchorMs).toISOString();
     const dayIso = (daysAgo: number) => new Date(anchorMs - daysAgo * 86_400_000).toISOString();
 
@@ -892,7 +893,8 @@ export class NicheSandboxDemoProvider implements GrowthObservationProvider<DemoS
 
             // Competitor shelf slots (Top 10 / Top 20)
             pack.competitors.forEach((comp, compIdx) => {
-              const compSlot = compIdx + 1 === ownOrgRank ? compIdx + 6 : compIdx + 1;
+              const compSlot = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]
+                .filter(slot => slot !== ownOrgRank && slot !== ownSponRank)[compIdx];
               rankObservations.push(
                 buildRankRecord({
                   organizationId,

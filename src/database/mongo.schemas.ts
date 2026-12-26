@@ -865,6 +865,12 @@ const benchmarkEventSchema=new Schema({
 },{versionKey:false});
 benchmarkEventSchema.index({organizationId:1,sequence:1},{unique:true});
 export const BenchmarkEventModel=models.BenchmarkEvent||model("BenchmarkEvent",benchmarkEventSchema);
+const collectionStateSchema=new Schema({
+ id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},
+ platform:{type:String,required:true},payload:{type:Schema.Types.Mixed,required:true}
+},{versionKey:false});
+collectionStateSchema.index({organizationId:1,platform:1},{unique:true});
+export const CollectionStateModel=models.CollectionState||model("CollectionState",collectionStateSchema);
 const marketplaceRunSchema = new Schema({
   id:{type:String,required:true,unique:true},organizationId:{type:String,required:true},
   source:String,platform:String,createdAt:String,actor:String,payload:Schema.Types.Mixed
@@ -1122,6 +1128,7 @@ export const GrowthRankObservationMongoSchema = new Schema(
     sponsoredRank: { type: Number, default: null },
     slotPosition: { type: Number, required: true },
     slotType: { type: String, enum: ["ORGANIC", "SPONSORED"], required: true },
+    stockKnown: Boolean,
     inStock: { type: Boolean, default: true },
     mrpPaisa: { type: Number, required: true },
     sellingPricePaisa: { type: Number, required: true },
@@ -1335,3 +1342,12 @@ export const GrowthManagedAdsConfigMongoSchema = new Schema(
 export const GrowthManagedAdsConfigModel =
   models.GrowthManagedAdsConfig ||
   model("GrowthManagedAdsConfig", GrowthManagedAdsConfigMongoSchema);
+
+const shelfActions = new Schema({
+  id: { type: String, required: true, unique: true },
+  organizationId: { type: String, required: true, index: true },
+  scope: { type: String, required: true },
+  revision: { type: Number, required: true },
+  payload: { type: Schema.Types.Mixed, required: true },
+}, { versionKey: false, collection: "growth_shelf_actions" });
+export const GrowthShelfActionModel = models.GrowthShelfAction || model("GrowthShelfAction", shelfActions);

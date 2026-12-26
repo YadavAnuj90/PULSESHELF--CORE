@@ -1,11 +1,6 @@
 import { safe } from "../../common/finance";
 import { sanitizeCsvCell } from "../../common/utils/csv-sanitize.util";
-import type {
-  GrowthKeywordWatchlistRecord,
-  GrowthPriceObservationRecord,
-  GrowthRankObservationRecord,
-  QCommPlatform,
-} from "../../database/database.types";
+import type { GrowthPriceObservationRecord, QCommPlatform } from "../../database/database.types";
 
 export interface ShareOfShelfBrandRow {
   brandName: string;
@@ -59,310 +54,7 @@ export function computeRankDelta(
   return effPrior - effCurr; // positive = climbed up closer to #1; negative = dropped ranks
 }
 
-export function computeSearchRankDashboard(params: {
-  ownBrandName: string;
-  watchlist: GrowthKeywordWatchlistRecord[];
-  observations: GrowthRankObservationRecord[];
-  filters?: { platform?: string; city?: string; keyword?: string };
-}) {
-  const fPlatform = params.filters?.platform?.trim() || "";
-  const fCity = params.filters?.city?.trim().toLowerCase() || "";
-  const fKeyword = params.filters?.keyword?.trim().toLowerCase() || "";
-
-  const filtered = params.observations.filter(
-    (o) =>
-      (!fPlatform || o.platform === fPlatform) &&
-      (!fCity || o.city.toLowerCase() === fCity) &&
-      (!fKeyword || o.normalizedKeyword === fKeyword),
-  );
-
-  const watchByKey = new Map(params.watchlist.map((w) => [w.normalizedKeyword, w]));
-  const maxObservedMs = filtered.reduce(
-    (mx, o) => Math.max(mx, Date.parse(o.observedAt)),
-    Date.now(),
-  );
-  const dayMs = 86_400_000;
-
-  // Group observations by (normalizedKeyword, platform, city) -> chronological snapshots
-  const cellGroups = new Map<string, GrowthRankObservationRecord[]>();
-  for (const obs of filtered) {
-    const k = `${obs.normalizedKeyword}|${obs.platform}|${obs.city}`;
-    const arr = cellGroups.get(k);
-    if (arr) arr.push(obs);
-    else cellGroups.set(k, [obs]);
-  }
-
-  // Latest shelf snapshot per (normalizedKeyword, platform, city) for Share of Shelf
-  const brandSlotAcc = new Map<
-    string,
-    { isOwn: boolean; top10: number; top20: number; orgTop10: number; sponTop10: number }
-  >();
-  let totalTop10Observed = 0;
-  let totalTop20Observed = 0;
-
-  const rankCells: KeywordRankCell[] = [];
-
-  for (const [, rows] of cellGroups.entries()) {
-    rows.sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt));
-    const latestDateKey = rows[rows.length - 1].observedAt.slice(0, 10);
-    const latestDayRows = rows.filter((r) => r.observedAt.slice(0, 10) === latestDateKey);
-
-    // Count unique (brandName, slotType, slotPosition) on latest day for Share of Shelf
-    const seenSlot = new Set<string>();
-    for (const r of latestDayRows) {
-      const slotKey = `${r.slotType}|${r.slotPosition}|${r.brandName.toLowerCase()}`;
-      if (seenSlot.has(slotKey)) continue;
-      seenSlot.add(slotKey);
-      const bKey = r.isOwnBrand ? "__OWN__" : r.brandName;
-      const acc = brandSlotAcc.get(bKey) ?? {
-        isOwn: r.isOwnBrand,
-        top10: 0,
-        top20: 0,
-        orgTop10: 0,
-        sponTop10: 0,
-      };
-      if (r.slotPosition <= 10) {
-        acc.top10 += 1;
-        totalTop10Observed += 1;
-        if (r.slotType === "ORGANIC") acc.orgTop10 += 1;
-        else acc.sponTop10 += 1;
-      }
-      if (r.slotPosition <= 20) {
-        acc.top20 += 1;
-        totalTop20Observed += 1;
-      }
-      brandSlotAcc.set(bKey, acc);
-    }
-
-    // Own-brand rank cell + historical deltas (7d, 14d, 30d)
-    const ownRows = rows.filter((r) => r.isOwnBrand);
-    if (ownRows.length === 0) continue;
-
-    const latestOwnDay = ownRows[ownRows.length - 1].observedAt.slice(0, 10);
-    const latestOwnSet = ownRows.filter((r) => r.observedAt.slice(0, 10) === latestOwnDay);
-    const bestOrganicToday = latestOwnSet.reduce<number | null>((best, r) => {
-      if (r.organicRank === null) return best;
-      return best === null ? r.organicRank : Math.min(best, r.organicRank);
-    }, null);
-    const bestSponsoredToday = latestOwnSet.reduce<number | null>((best, r) => {
-      if (r.sponsoredRank === null) return best;
-      return best === null ? r.sponsoredRank : Math.min(best, r.sponsoredRank);
-    }, null);
-    const anchorMs = Date.parse(ownRows[ownRows.length - 1].observedAt);
-
-    const findBestPriorRank = (targetDaysAgo: number, field: "organicRank" | "sponsoredRank") => {
-      const targetMs = anchorMs - targetDaysAgo * dayMs;
-      let closestDay: string | null = null;
-      let minDist = Infinity;
-      for (const r of ownRows) {
-        const dKey = r.observedAt.slice(0, 10);
-        if (dKey === latestOwnDay) continue;
-        const dist = Math.abs(Date.parse(r.observedAt) - targetMs);
-        if (dist <= 4.5 * dayMs && dist < minDist) {
-          minDist = dist;
-          closestDay = dKey;
-        }
-      }
-      if (!closestDay) return undefined;
-      return ownRows
-        .filter((r) => r.observedAt.slice(0, 10) === closestDay)
-        .reduce<number | null>((best, r) => {
-          const val = r[field];
-          if (val === null) return best;
-          return best === null ? val : Math.min(best, val);
-        }, null);
-    };
-
-    const prior7Org = findBestPriorRank(7, "organicRank");
-    const prior14Org = findBestPriorRank(14, "organicRank");
-    const prior30Org = findBestPriorRank(30, "organicRank");
-    const prior7Spon = findBestPriorRank(7, "sponsoredRank");
-
-    const delta7d = prior7Org === undefined ? null : computeRankDelta(bestOrganicToday, prior7Org);
-    const delta14d =
-      prior14Org === undefined ? null : computeRankDelta(bestOrganicToday, prior14Org);
-    const delta30d =
-      prior30Org === undefined ? null : computeRankDelta(bestOrganicToday, prior30Org);
-    const sponsoredDelta7d =
-      prior7Spon === undefined ? null : computeRankDelta(bestSponsoredToday, prior7Spon);
-
-    const sample = latestOwnSet[0];
-    const watch = watchByKey.get(sample.normalizedKeyword);
-    const fold1Cutoff = watch?.fold1Cutoff ?? 6;
-    const dropThreshold = watch?.rankDropThreshold ?? 3;
-    const inFold1 = bestOrganicToday !== null && bestOrganicToday <= fold1Cutoff;
-    const priorWasFold1 = prior7Org != null && prior7Org <= fold1Cutoff;
-
-    let rankDropTriggered = false;
-    let dropReason: string | null = null;
-    if (delta7d !== null && delta7d <= -dropThreshold) {
-      rankDropTriggered = true;
-      dropReason =
-        priorWasFold1 && !inFold1
-          ? `Dropped ${Math.abs(delta7d)} spots (#${prior7Org} → ${bestOrganicToday ? `#${bestOrganicToday}` : "Out of Top 20"}) & fell below Fold 1`
-          : `Dropped ${Math.abs(delta7d)} spots in 7d (#${prior7Org} → ${bestOrganicToday ? `#${bestOrganicToday}` : "Out of Top 20"})`;
-    } else if (priorWasFold1 && !inFold1) {
-      rankDropTriggered = true;
-      dropReason = `Fell out of Fold 1 (cutoff #${fold1Cutoff}; now ${bestOrganicToday ? `#${bestOrganicToday}` : "Not in Top 20"})`;
-    }
-
-    const unitPricePaisa = watch?.heroUnitPricePaisa || sample.sellingPricePaisa || 0;
-    const baseDailyOrders = watch?.estimatedDailyOrdersAtRank1 ?? 0;
-    const lostSpots =
-      delta7d !== null && delta7d < 0 ? Math.abs(delta7d) : priorWasFold1 && !inFold1 ? 3 : 0;
-    const estimatedDailyImpactPaisa = rankDropTriggered
-      ? safe(Math.round(baseDailyOrders * Math.min(0.65, lostSpots * 0.09) * unitPricePaisa))
-      : 0;
-
-    rankCells.push({
-      keyword: sample.keyword,
-      normalizedKeyword: sample.normalizedKeyword,
-      platform: sample.platform,
-      city: sample.city,
-      pinCode: sample.pinCode,
-      skuCode: sample.skuCode,
-      productTitle: sample.productTitle,
-      organicRank: bestOrganicToday,
-      organicDisplay: bestOrganicToday !== null ? `#${bestOrganicToday}` : "Not in Top 20",
-      sponsoredRank: bestSponsoredToday,
-      sponsoredDisplay: bestSponsoredToday !== null ? `Ad #${bestSponsoredToday}` : "No active ad",
-      inFold1,
-      fold1Cutoff,
-      delta7d,
-      delta14d,
-      delta30d,
-      sponsoredDelta7d,
-      rankDropTriggered,
-      dropReason,
-      estimatedDailyImpactPaisa,
-      observedAt: sample.observedAt,
-    });
-  }
-
-  // Share of Shelf comparison: Own Brand + Top 5 named competitors
-  const ownAcc = brandSlotAcc.get("__OWN__") ?? {
-    isOwn: true,
-    top10: 0,
-    top20: 0,
-    orgTop10: 0,
-    sponTop10: 0,
-  };
-  const competitorEntries = [...brandSlotAcc.entries()]
-    .filter(([k]) => k !== "__OWN__")
-    .sort((a, b) => b[1].top10 - a[1].top10 || b[1].top20 - a[1].top20)
-    .slice(0, 5);
-
-  const toShareRow = (
-    name: string,
-    acc: { isOwn: boolean; top10: number; top20: number; orgTop10: number; sponTop10: number },
-  ): ShareOfShelfBrandRow => ({
-    brandName: name,
-    isOwnBrand: acc.isOwn,
-    top10Slots: acc.top10,
-    top20Slots: acc.top20,
-    top10SharePct:
-      totalTop10Observed > 0 ? Math.round((acc.top10 * 1000) / totalTop10Observed) / 10 : 0,
-    top20SharePct:
-      totalTop20Observed > 0 ? Math.round((acc.top20 * 1000) / totalTop20Observed) / 10 : 0,
-    organicSlotsTop10: acc.orgTop10,
-    sponsoredSlotsTop10: acc.sponTop10,
-  });
-
-  const shareOfShelf: ShareOfShelfBrandRow[] = [
-    toShareRow(params.ownBrandName || "Your Brand", ownAcc),
-    ...competitorEntries.map(([name, acc]) => toShareRow(name, acc)),
-  ];
-
-  // Trendline by calendar date
-  const byDate = new Map<
-    string,
-    { orgSum: number; orgN: number; sponSum: number; sponN: number; ownT10: number; allT10: number }
-  >();
-  for (const o of filtered) {
-    if (maxObservedMs - Date.parse(o.observedAt) > 35 * dayMs) continue;
-    const dKey = o.observedAt.slice(0, 10);
-    const bucket = byDate.get(dKey) ?? {
-      orgSum: 0,
-      orgN: 0,
-      sponSum: 0,
-      sponN: 0,
-      ownT10: 0,
-      allT10: 0,
-    };
-    if (o.slotPosition <= 10) {
-      bucket.allT10 += 1;
-      if (o.isOwnBrand) bucket.ownT10 += 1;
-    }
-    if (o.isOwnBrand && o.organicRank !== null) {
-      bucket.orgSum += o.organicRank;
-      bucket.orgN += 1;
-    }
-    if (o.isOwnBrand && o.sponsoredRank !== null) {
-      bucket.sponSum += o.sponsoredRank;
-      bucket.sponN += 1;
-    }
-    byDate.set(dKey, bucket);
-  }
-
-  const trendline: RankTrendPoint[] = [...byDate.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, b]) => ({
-      date,
-      avgOrganicRank: b.orgN > 0 ? Math.round((b.orgSum / b.orgN) * 10) / 10 : null,
-      avgSponsoredRank: b.sponN > 0 ? Math.round((b.sponSum / b.sponN) * 10) / 10 : null,
-      ownTop10SharePct: b.allT10 > 0 ? Math.round((b.ownT10 * 1000) / b.allT10) / 10 : 0,
-    }));
-
-  const losingRank = [...rankCells]
-    .filter((c) => c.rankDropTriggered)
-    .sort(
-      (a, b) =>
-        b.estimatedDailyImpactPaisa - a.estimatedDailyImpactPaisa ||
-        (a.delta7d ?? 0) - (b.delta7d ?? 0),
-    );
-
-  rankCells.sort(
-    (a, b) =>
-      Number(b.rankDropTriggered) - Number(a.rankDropTriggered) ||
-      (a.organicRank ?? 99) - (b.organicRank ?? 99),
-  );
-
-  const orgRanked = rankCells.filter((c) => c.organicRank !== null);
-  const avgOrganicRank =
-    orgRanked.length > 0
-      ? Math.round(
-          (orgRanked.reduce((s, c) => s + (c.organicRank ?? 0), 0) / orgRanked.length) * 10,
-        ) / 10
-      : null;
-
-  return {
-    summary: {
-      trackedKeywordsCount: params.watchlist.length,
-      evaluatedCellsCount: rankCells.length,
-      ownTop10SharePct: shareOfShelf[0]?.top10SharePct ?? 0,
-      ownTop20SharePct: shareOfShelf[0]?.top20SharePct ?? 0,
-      fold1PresencePct:
-        rankCells.length > 0
-          ? Math.round((rankCells.filter((c) => c.inFold1).length * 1000) / rankCells.length) / 10
-          : 0,
-      avgOrganicRank,
-      rankDropAlertsCount: losingRank.length,
-      estimatedDailyRevenueAtRiskPaisa: losingRank.reduce(
-        (sum, r) => safe(sum + r.estimatedDailyImpactPaisa),
-        0,
-      ),
-    },
-    shareOfShelf,
-    trendline,
-    losingRank,
-    rankCells,
-    availableFilters: {
-      platforms: [...new Set(params.observations.map((o) => o.platform))].sort(),
-      cities: [...new Set(params.observations.map((o) => o.city))].sort(),
-      keywords: [...new Set(params.observations.map((o) => o.keyword))].sort(),
-    },
-  };
-}
+export { computeSearchRankDashboard } from "./digital-shelf";
 
 // === Competitor Price & Discount Intelligence Engine ===
 
@@ -697,7 +389,7 @@ export function computePricingDashboard(params: {
   };
 }
 
-export function buildSearchRankCsv(cells: KeywordRankCell[]): string {
+export function buildSearchRankCsv(cells: import("./digital-shelf").ShelfCell[]): string {
   const header = [
     "Keyword",
     "Platform",
@@ -715,6 +407,15 @@ export function buildSearchRankCsv(cells: KeywordRankCell[]): string {
     "Trigger Reason",
     "Est. Daily Impact (INR)",
     "Observed At",
+    "Category",
+    "Sponsored 7d Delta",
+    "First screen",
+    "Stock",
+    "Freshness",
+    "Conflicts",
+    "Priority",
+    "Signals",
+    "Suggested actions",
   ];
   const lines = [header.join(",")];
   for (const c of cells) {
@@ -728,14 +429,23 @@ export function buildSearchRankCsv(cells: KeywordRankCell[]): string {
         c.productTitle,
         c.organicDisplay,
         c.sponsoredDisplay,
-        c.inFold1 ? "YES" : "NO",
+        c.organicRank === null && !c.outside ? "Unknown" : c.inFold1 ? "YES" : "NO",
         c.delta7d ?? "",
         c.delta14d ?? "",
         c.delta30d ?? "",
-        c.rankDropTriggered ? "ALERT" : "OK",
+        c.delta7d === null ? "Unknown" : c.rankDropTriggered ? "ALERT" : "OK",
         c.dropReason ?? "",
         (c.estimatedDailyImpactPaisa / 100).toFixed(2),
         c.observedAt,
+        c.category,
+        c.sponsoredDelta7d ?? "",
+        c.visible ?? "Unknown",
+        c.inStock ?? "Unknown",
+        c.stale ? "Stale" : "Fresh",
+        c.conflicts,
+        c.score ?? "",
+        c.reasons.map((r) => r.signal).join(" | "),
+        c.reasons.map((r) => r.action).join(" | "),
       ]
         .map((v) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`)
         .join(","),

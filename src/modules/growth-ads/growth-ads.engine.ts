@@ -204,13 +204,18 @@ function resolveShelfSignal(
 ): ShelfCompetitiveSignal | undefined {
   if (!normalizedKeyword) return undefined;
   const cityLower = city.toLowerCase();
-  return shelfSignals.find(
+  const matches = shelfSignals.filter(
     (s) =>
       s.platform === platform &&
       (cityLower === "pan-india" || s.city.toLowerCase() === cityLower) &&
       s.skuCode.toUpperCase() === skuCode.toUpperCase() &&
       s.normalizedKeyword === normalizedKeyword,
   );
+  const first = matches[0];
+  if (!first || matches.some(s => s.organicRank !== first.organicRank ||
+    s.competitorSponsoredCount !== first.competitorSponsoredCount ||
+    s.rankDropTriggered !== first.rankDropTriggered)) return undefined;
+  return first;
 }
 
 export function generateAdRoasRecommendations(params: {

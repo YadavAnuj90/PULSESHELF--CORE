@@ -1,5 +1,7 @@
+import { forecastRequest, forecastHeader, parseDemand, demandIndex } from "./availability-forecast";
 import {
   BadRequestException,
+  ConflictException,
   Body,
   Controller,
   Delete,
@@ -130,14 +132,17 @@ export class StockoutAutomationController {
           );
           const rule = settings.find((e) => e.payload.kind === "saRules")?.payload;
           if (rule?.kind !== "saRules" || !rule.rules.intervalMinutes) continue;
-          const last = settings.find((e) => e.payload.kind === "saEvaluation")?.payload;
+          const last = settings.find(
+            (e) => e.payload.kind === "saEvaluation" && e.payload.summary.dispatch !== false,
+          )?.payload;
           if (
             last?.kind === "saEvaluation" &&
             Date.now() - Date.parse(last.summary.ranAt) < rule.rules.intervalMinutes * 60000
           )
             continue;
           const owner = await this.db.findOne("users", { id: org.ownerUserId });
-          if (owner) await this.execute({ ...owner, activeOrganizationId: org.id }, true, true);
+          if (owner && org.memberIds.includes(owner.id))
+            await this.execute({ ...owner, activeOrganizationId: org.id }, true, true);
         } catch {
           console.error("Stockout check failed", org.id);
         }
@@ -158,7 +163,10 @@ export class StockoutAutomationController {
       jobs.length = 0;
       return work(async (params) => {
         if (params.channel.type === "IN_APP")
-          return dispatchChannelAlert({ ...params, messageText: withoutFinance(params.messageText) });
+          return dispatchChannelAlert({
+            ...params,
+            messageText: withoutFinance(params.messageText),
+          });
         const { channel, incidentId, dedupKey, alertType, severity } = params;
         const log: AlertDeliveryLog = {
           id: "dlv_" + randomUUID(),
@@ -243,7 +251,10 @@ export class StockoutAutomationController {
   private async scope(user: User, writeAdmin = false) {
     const organizationId = user.activeOrganizationId;
     const org = await this.db.findOne("organizations", { id: organizationId });
-    check(org && !org.suspended && org.workspaceMode !== "SANDBOX", "Choose an active live workspace");
+    check(
+      org && !org.suspended && org.workspaceMode !== "SANDBOX",
+      "Choose an active live workspace",
+    );
     const role = resolveEffectiveRole(user, org);
     const finance = role === "founder" || role === "ca";
     const policy = org.accessRules?.find((r) => r.userId === user.id);
@@ -258,14 +269,24 @@ export class StockoutAutomationController {
 
   private async loadWorkspaceData(organizationId: string) {
     const f = { organizationId };
-    const [history, monitors, darkStoreStocks, skus, runs] = await Promise.all([
+    const [history, monitors, darkStoreStocks, skus, runs, states, org] = await Promise.all([
       this.db.findMany("operationsEvents", f, { sort: { sequence: 1 } }),
       this.db.findMany("pinCodeMonitors", f),
       this.db.findMany("darkStoreStocks", f),
       this.db.findMany("skus", f),
       this.db.findMany("marketplaceRuns", f),
+      this.db.findMany("collectionStates", f),
+      this.db.findOne("organizations", { id: organizationId }),
     ]);
-    return { history, monitors, darkStoreStocks, skus, runs };
+    return {
+      history,
+      monitors,
+      darkStoreStocks,
+      skus,
+      runs,
+      monitorMinutes: org?.pinSchedule?.minutes,
+      freshness: Object.fromEntries(states.map((s) => [s.platform, s.payload.rules.stock])),
+    };
   }
 
   private async appendEvents(
@@ -289,7 +310,9 @@ export class StockoutAutomationController {
         overdue: inc.status !== "CLOSED" && now > Date.parse(inc.dueAt),
         estimatedLostSalesPaisa: finance ? inc.estimatedLostSalesPaisa : null,
         estimatedLostSalesInr:
-          finance && inc.estimatedLostSalesPaisa !== null ? inc.estimatedLostSalesPaisa / 100 : null,
+          finance && inc.estimatedLostSalesPaisa !== null
+            ? inc.estimatedLostSalesPaisa / 100
+            : null,
         formattedMessage: formatStockoutAlertMessage(
           {
             ...inc,
@@ -316,11 +339,7 @@ export class StockoutAutomationController {
   ) {
     const state = reconstructAutomationState(data.history);
     const { alerts } = evaluateStockoutAlerts({
-      monitors: data.monitors,
-      darkStoreStocks: data.darkStoreStocks,
-      skus: data.skus,
-      runs: data.runs,
-      history: data.history,
+      ...data,
       existingIncidents: state.incidents,
       rules: state.rules,
       now,
@@ -332,7 +351,11 @@ export class StockoutAutomationController {
     const unreadCount = state.notifications.filter((n) => !n.readByUserIds.includes(userId)).length;
     const exposure = new Map<string, number>();
     for (const alert of alerts) {
-      const key = JSON.stringify([alert.platform, alert.darkStoreCode.trim().toUpperCase(), alert.sku]);
+      const key = JSON.stringify([
+        alert.platform,
+        alert.darkStoreCode.trim().toUpperCase(),
+        alert.sku,
+      ]);
       exposure.set(key, Math.max(exposure.get(key) ?? 0, alert.estimatedLostSalesPaisa ?? 0));
     }
     const totalEstimatedDailyLossPaisa = finance
@@ -421,6 +444,121 @@ export class StockoutAutomationController {
     });
   }
 
+  @Get("forecast")
+  @ApiOperation({
+    summary: "Project store depletion, shared inventory and verified stockout tasks",
+  })
+  async forecast(@CurrentUser() user: User) {
+    return this.db.readSnapshot(async () => {
+      const { finance, organizationId } = await this.scope(user);
+      const data = await this.loadWorkspaceData(organizationId);
+      const state = reconstructAutomationState(data.history),
+        now = Date.now();
+      const { alerts, projections, demand } = evaluateStockoutAlerts({
+        ...data,
+        existingIncidents: state.incidents,
+        rules: state.rules,
+        now,
+        includeFinance: finance,
+      });
+      const risk = new Map<string, (typeof alerts)[number]>();
+      for (const a of alerts)
+        if (!risk.has(a.locationKey) && a.alertType !== "RESTOCK_CONFIRMED")
+          risk.set(a.locationKey, a);
+      const rows = projections
+        .map((p) => {
+          const a = risk.get(p.locationKey);
+          return {
+            ...p,
+            alert: a?.alertType,
+            owner: a?.assignedOwner,
+            risk: a?.estimatedLostSalesPaisa ?? null,
+            taskUnits: a?.recommendedReplenishmentUnits ?? 0,
+            reason: p.reason || a?.reason || "",
+          };
+        })
+        .sort(
+          (a, b) => (a.cover ?? Infinity) - (b.cover ?? Infinity) || (b.risk ?? 0) - (a.risk ?? 0),
+        );
+      const tasks = this.decorateIncidents(state.incidents, finance, now).map((i) => ({
+        id: i.id,
+        platform: i.platform,
+        sku: i.sku,
+        store: i.darkStoreCode,
+        pin: i.pinCode,
+        city: i.city,
+        kind: i.alertType,
+        status: i.status,
+        owner: i.ownerName,
+        units: i.recommendedReplenishmentUnits,
+        due: i.dueAt,
+        level: i.escalationLevel,
+        opened: i.reopenedAt ?? i.openedAt,
+        verified: i.resolvedByObservationAt,
+        closed: i.resolvedAt,
+        overdue: i.overdue,
+        cycles: i.reopenCount,
+      }));
+      return {
+        now,
+        finance,
+        rows,
+        tasks,
+        template: forecastHeader,
+        revision: demand.revision,
+        lastImport: finance ? demand.lastImport : null,
+        scheduled: demand.scheduled,
+        interval:
+          process.env.STOCKOUT_SCHEDULER === "off" || process.env.NODE_ENV === "test"
+            ? 0
+            : state.rules.intervalMinutes,
+        channels: channelsFor(state.channels, new Date(now).toISOString())
+          .filter((c) => c.enabled)
+          .map((c) => c.type),
+      };
+    });
+  }
+
+  @Post("forecast")
+  @Roles("founder", "ca")
+  @ApiOperation({ summary: "Import daily store sales and dated season and promotion changes" })
+  @ApiZodBody(forecastRequest)
+  async importForecast(@CurrentUser() user: User, @Body() raw: unknown) {
+    const parsed = forecastRequest.safeParse(raw);
+    check(parsed.success, "Provide a demand file, source reference and current revision.");
+    const { csv, evidence, revision } = parsed.data;
+    return this.db.runTransaction(async () => {
+      const id = user.activeOrganizationId;
+      await this.db.lockFinance(id);
+      await this.scope(user, true);
+      const data = await this.loadWorkspaceData(id);
+      const now = Date.now();
+      const rows = parseDemand(csv, now);
+      const index = demandIndex(data.history, now);
+      if (index.revision !== revision)
+        throw new ConflictException("Demand inputs changed. Refresh before importing.");
+      const ids = new Set<string>();
+      const add = (platform: string, store: string, sku: string) =>
+        ids.add(JSON.stringify([platform, store.trim().toUpperCase(), sku.trim().toUpperCase()]));
+      for (const m of data.monitors) if (m.enabled) add(m.platform, m.darkStoreCode, m.internalSku);
+      for (const m of data.darkStoreStocks) add(m.platform, m.darkStoreCode, m.internalSku);
+      for (const r of data.runs)
+        if (r.payload.status === "Success")
+          for (const l of r.payload.lines) if (l.sku && l.store) add(r.platform, l.store, l.sku);
+      rows.forEach((r, i) =>
+        check(
+          ids.has(JSON.stringify([r.platform, r.store, r.sku])),
+          "Row " + (i + 2) + " · Register this platform, store and SKU first.",
+        ),
+      );
+      await this.db.insertOne(
+        "operationsEvents",
+        event(user, data.history.length + 1, { kind: "availabilityDemand", evidence, rows }),
+      );
+      return { message: rows.length + " demand rows saved.", revision: revision + 1 };
+    });
+  }
+
   @Post("evaluate")
   @ApiOperation({
     summary:
@@ -447,16 +585,13 @@ export class StockoutAutomationController {
         if (
           !finance ||
           !interval ||
-          now - Date.parse(state.evaluations[0]?.ranAt || "") < interval * 60000
+          now - Date.parse(state.evaluations.find((e) => e.dispatch !== false)?.ranAt || "") <
+            interval * 60000
         )
           return;
       }
       const { alerts, verifiedRestocks } = evaluateStockoutAlerts({
-        monitors: data.monitors,
-        darkStoreStocks: data.darkStoreStocks,
-        skus: data.skus,
-        runs: data.runs,
-        history: data.history,
+        ...data,
         existingIncidents: state.incidents,
         rules: state.rules,
         now,
@@ -522,12 +657,21 @@ export class StockoutAutomationController {
 
           alert.assignedOwner = existingOpen.ownerName;
           alert.formattedMessage = formatStockoutAlertMessage(alert);
-          existingOpen.onHandUnits = alert.onHandUnits;
-          existingOpen.dailyRunRate = alert.dailyRunRate;
-          existingOpen.coverHours = alert.coverHours;
-          existingOpen.estimatedLostSalesPaisa = alert.estimatedLostSalesPaisa;
-          existingOpen.recommendedReplenishmentUnits = alert.recommendedReplenishmentUnits;
-          if (severityRank(alert.severity) >= severityRank(existingOpen.severity)) {
+          if (
+            alert.alertType !== "HIGH_DEMAND_SPIKE" ||
+            existingOpen.alertType === "HIGH_DEMAND_SPIKE"
+          ) {
+            existingOpen.onHandUnits = alert.onHandUnits;
+            existingOpen.dailyRunRate = alert.dailyRunRate;
+            existingOpen.coverHours = alert.coverHours;
+            existingOpen.estimatedLostSalesPaisa = alert.estimatedLostSalesPaisa;
+            existingOpen.recommendedReplenishmentUnits = alert.recommendedReplenishmentUnits;
+          }
+          if (
+            severityRank(alert.severity) >= severityRank(existingOpen.severity) &&
+            (alert.alertType !== "HIGH_DEMAND_SPIKE" ||
+              existingOpen.alertType === "HIGH_DEMAND_SPIKE")
+          ) {
             if (severityRank(alert.severity) > severityRank(existingOpen.severity)) {
               existingOpen.dueAt = [
                 existingOpen.dueAt,
@@ -564,7 +708,7 @@ export class StockoutAutomationController {
           }
 
           // Record new alert type or refresh after cooldown
-          existingOpen.lastAlertByType[alert.alertType] = nowIso;
+          if (shouldDispatch) existingOpen.lastAlertByType[alert.alertType] = nowIso;
           existingOpen.lastAlertAt = nowIso;
           existingOpen.timeline.unshift({
             at: nowIso,
@@ -610,7 +754,7 @@ export class StockoutAutomationController {
           recentClosed.estimatedLostSalesPaisa = alert.estimatedLostSalesPaisa;
           recentClosed.recommendedReplenishmentUnits = alert.recommendedReplenishmentUnits;
           recentClosed.lastAlertAt = nowIso;
-          recentClosed.lastAlertByType = { [alert.alertType]: nowIso };
+          recentClosed.lastAlertByType = { [alert.alertType]: shouldDispatch ? nowIso : null };
           recentClosed.reopenedAt = nowIso;
           recentClosed.reopenCount += 1;
           recentClosed.resolvedAt = null;
@@ -683,7 +827,7 @@ export class StockoutAutomationController {
           lastEscalatedAt: null,
           suppressedCount: 0,
           lastSuppressedAt: null,
-          lastAlertByType: { [alert.alertType]: nowIso },
+          lastAlertByType: { [alert.alertType]: shouldDispatch ? nowIso : null },
           overdue: false,
           rootCause: null,
           evidence: [],
@@ -760,7 +904,7 @@ export class StockoutAutomationController {
             ),
             isEscalation: false,
           });
-        } else if (shouldAutoEscalate(inc, state.rules, now)) {
+        } else if (shouldDispatch && shouldAutoEscalate(inc, state.rules, now)) {
           inc.escalationLevel += 1;
           inc.status = "ESCALATED";
           inc.lastEscalatedAt = nowIso;
@@ -827,6 +971,7 @@ export class StockoutAutomationController {
       }
 
       const summary: EvaluationSummary = {
+        dispatch: shouldDispatch,
         id: `evl_${randomUUID().slice(0, 10)}`,
         ranAt: nowIso,
         actor: user.email,
@@ -907,7 +1052,9 @@ export class StockoutAutomationController {
       throw new BadRequestException("Enter a valid email recipient for the Email channel.");
     }
     if (["SLACK", "TEAMS", "WEBHOOK"].includes(input.type) && !input.id && !input.target) {
-      throw new BadRequestException("Webhook URL is required for Slack, Teams, and Webhook channels.");
+      throw new BadRequestException(
+        "Webhook URL is required for Slack, Teams, and Webhook channels.",
+      );
     }
 
     return this.db.runTransaction(async () => {
@@ -925,7 +1072,9 @@ export class StockoutAutomationController {
         check(/^\+?[1-9]\d{9,14}$/.test(input.target), "Enter a valid phone number");
       const nowIso = new Date().toISOString();
 
-      const targetEnc = input.target ? encryptChannelTarget(input.target) : (existing?.targetEnc ?? "");
+      const targetEnc = input.target
+        ? encryptChannelTarget(input.target)
+        : (existing?.targetEnc ?? "");
       const targetMasked = input.target
         ? maskTarget(input.type, input.target)
         : (existing?.targetMasked ?? maskTarget(input.type, ""));
@@ -1078,7 +1227,9 @@ export class StockoutAutomationController {
   }
 
   @Delete("push/:id")
-  @ApiOperation({ summary: "Remove a browser Web Push subscription belonging to the signed-in user" })
+  @ApiOperation({
+    summary: "Remove a browser Web Push subscription belonging to the signed-in user",
+  })
   @ApiOkResponse({ description: "Push subscription removed." })
   async removePush(@CurrentUser() user: User, @Param("id") id: string) {
     return this.db.runTransaction(async () => {
@@ -1112,7 +1263,10 @@ export class StockoutAutomationController {
         { organizationId },
         { sort: { sequence: 1 } },
       );
-      if (id !== "all" && !reconstructAutomationState(history).notifications.some((n) => n.id === id))
+      if (
+        id !== "all" &&
+        !reconstructAutomationState(history).notifications.some((n) => n.id === id)
+      )
         throw new NotFoundException("Notification not found");
       await this.appendEvents(user, history, [{ kind: "saNotificationRead", id, userId: user.id }]);
       return { ok: true, id };
@@ -1120,7 +1274,9 @@ export class StockoutAutomationController {
   }
 
   @Post("incidents/:id/assign")
-  @ApiOperation({ summary: "Assign owner and optional SLA resolution deadline to a stockout incident" })
+  @ApiOperation({
+    summary: "Assign owner and optional SLA resolution deadline to a stockout incident",
+  })
   @ApiZodBody(AssignIncidentSchema)
   @ApiOkResponse({ description: "Updated incident." })
   async assignIncident(@CurrentUser() user: User, @Param("id") id: string, @Body() raw: unknown) {
@@ -1185,7 +1341,10 @@ export class StockoutAutomationController {
       const state = reconstructAutomationState(data.history);
       const inc = state.incidents.find((i) => i.id === id);
       if (!inc) throw new NotFoundException("Incident not found.");
-      check(inc.status !== "CLOSED", "Reopen this closed incident before logging further progress.");
+      check(
+        inc.status !== "CLOSED",
+        "Reopen this closed incident before logging further progress.",
+      );
 
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
@@ -1193,11 +1352,7 @@ export class StockoutAutomationController {
 
       if (parsed.data.status === "CLOSED") {
         const { verifiedRestocks, alerts: currentAlerts } = evaluateStockoutAlerts({
-          monitors: data.monitors,
-          darkStoreStocks: data.darkStoreStocks,
-          skus: data.skus,
-          runs: data.runs,
-          history: data.history,
+          ...data,
           existingIncidents: state.incidents,
           rules: state.rules,
           now,
@@ -1235,13 +1390,17 @@ export class StockoutAutomationController {
         status: updated.status,
         note: parsed.data.note,
       });
-      await this.appendEvents(user, data.history, [{ kind: "saIncidentUpsert", incident: updated }]);
+      await this.appendEvents(user, data.history, [
+        { kind: "saIncidentUpsert", incident: updated },
+      ]);
       return { ok: true, incident: this.decorateIncidents([updated], finance, now)[0] };
     });
   }
 
   @Post("incidents/:id/escalate")
-  @ApiOperation({ summary: "Manually escalate incident priority level and notify escalation channels" })
+  @ApiOperation({
+    summary: "Manually escalate incident priority level and notify escalation channels",
+  })
   @ApiZodBody(EscalateIncidentSchema)
   @ApiOkResponse({ description: "Escalated incident." })
   async escalateIncident(@CurrentUser() user: User, @Param("id") id: string, @Body() raw: unknown) {
@@ -1348,7 +1507,8 @@ export class StockoutAutomationController {
 
   @Post("incidents/:id/evidence")
   @ApiOperation({
-    summary: "Attach POD scan, QC photo, packing video, GRN ref or screenshot evidence to an incident",
+    summary:
+      "Attach POD scan, QC photo, packing video, GRN ref or screenshot evidence to an incident",
   })
   @ApiZodBody(EvidenceSchema)
   @ApiOkResponse({ description: "Updated incident with attached SHA-256 stamped evidence." })
@@ -1423,7 +1583,7 @@ export class StockoutAutomationController {
         acknowledgedAt: null,
         lastEscalatedAt: null,
         escalationLevel: 0,
-        lastAlertByType: {},
+        lastAlertByType: { [inc.alertType]: null },
         resolvedAt: null,
         resolvedByObservationAt: null,
         closedReason: null,
@@ -1465,11 +1625,7 @@ export class StockoutAutomationController {
       const data = await this.loadWorkspaceData(organizationId);
       const state = reconstructAutomationState(data.history);
       const { alerts } = evaluateStockoutAlerts({
-        monitors: data.monitors,
-        darkStoreStocks: data.darkStoreStocks,
-        skus: data.skus,
-        runs: data.runs,
-        history: data.history,
+        ...data,
         existingIncidents: state.incidents,
         rules: state.rules,
         now: Date.now(),

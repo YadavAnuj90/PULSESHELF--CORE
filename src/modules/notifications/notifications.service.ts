@@ -98,6 +98,8 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     const lines = [
       "PulseShelf Monday 9:00 AM Brief — "+org.name+(org.workspaceMode==="SANDBOX"?" (sandbox)":""),
       "Growth priorities",
+      ...(growth.dataHealth && (growth.dataHealth.gaps||growth.dataHealth.stale||growth.dataHealth.failed)
+        ? ["Data check · "+growth.dataHealth.gaps+" coverage gaps · "+growth.dataHealth.stale+" stale datasets · "+growth.dataHealth.failed+" syncs need attention. Review Data collection before acting."] : []),
       pins?.known ? "Availability "+pins.availability+"% · "+pins.outages+" out of stock across "+pins.known+" known PIN listings" : "No current PIN readings",
       search.latest ? "Top 10 shelf share "+search.share+"% · "+search.drops+" rank drops · latest "+search.latest.slice(0,10) : "Add keyword and rank observations",
       pricing.latest ? pricing.alerts+" pricing alerts · "+pricing.undercuts+" undercuts · latest "+pricing.latest.slice(0,10) : "Add competitor prices",

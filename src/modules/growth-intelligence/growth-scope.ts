@@ -15,16 +15,17 @@ export function requireGrowthSandbox(org: Organization) {
 
 export async function availabilityForGrowth(db: DatabaseService, org: Organization) {
   const f = { organizationId: org.id };
-  const [monitors, runs, events, stocks] = await Promise.all([
+  const [monitors, runs, events, stocks, states] = await Promise.all([
     db.findMany("pinCodeMonitors", { ...f, enabled: true }),
     db.findMany("marketplaceRuns", f),
     db.findMany("operationsEvents", f, { sort: { sequence: 1 } }),
     db.findMany("darkStoreStocks", f),
+    db.findMany("collectionStates", f),
   ]);
   const now = Date.now(),
     minutes = org.pinSchedule?.minutes || 0;
   return {
-    pins: intelligence(monitors, runs, events, minutes, now, 7, false),
+    pins: intelligence(monitors, runs, events, minutes, now, 7, false, Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.stock]))),
     stores: storeReport(events, runs, monitors, stocks, now, minutes),
   };
 }

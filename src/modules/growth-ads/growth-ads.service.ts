@@ -353,20 +353,21 @@ export class GrowthAdsService {
     fileName: string,
     buffer: Buffer,
     defaultPlatform?: GrowthAdPlatform,
+    sourceKind: "AUTHORIZED_FEED" | "PORTAL_CSV_XLSX" = "PORTAL_CSV_XLSX",
   ) {
     const { organizationId } = await this.resolveContext(user);
     const parsed = await parseQuickCommerceAdReport({
       organizationId,
       fileName,
       buffer,
-      sourceKind: "PORTAL_CSV_XLSX",
+      sourceKind,
       defaultPlatform,
     });
     return this.persistAdBatch({
       user,
       organizationId,
       fileName,
-      sourceKind: "PORTAL_CSV_XLSX",
+      sourceKind,
       parsed,
     });
   }

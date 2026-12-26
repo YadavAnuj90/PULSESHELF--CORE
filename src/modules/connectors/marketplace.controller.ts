@@ -1,3 +1,5 @@
+import { CollectionService } from "./collection.service";
+import { controls } from "./coverage";
 import {
   ForbiddenException,
   Controller,
@@ -13,7 +15,7 @@ import { ApiOperation, ApiTags } from "@nestjs/swagger";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import Papa from "papaparse";
-import { ApiAuthSecurity } from "../../common/swagger/zod-openapi.util";
+import { ApiAuthSecurity, ApiZodBody } from "../../common/swagger/zod-openapi.util";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
@@ -58,7 +60,7 @@ const command = z.discriminatedUnion("kind", [
     sku: z.string().min(1),
   }),
 ]);
-const stale = (line: Line) => Date.now() - Date.parse(line.observed) > 86400000;
+
 function latest(history: FeedRun[]) {
   const rows = new Map<string, Line & { platform: QCommPlatform; source: string; run: string }>();
   for (const r of history)
@@ -76,11 +78,17 @@ function latest(history: FeedRun[]) {
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles("founder", "ca", "ops")
 export class MarketplaceController {
-  constructor(private db: DatabaseService) {}
+  constructor(
+    private db: DatabaseService,
+    private collection: CollectionService,
+  ) {}
   private async context(u: User, write = false) {
     const organizationId = u.activeOrganizationId;
     const org = await this.db.findOne("organizations", { id: organizationId });
-    check(org && !org.suspended && org.workspaceMode !== "SANDBOX", "Choose an active live workspace");
+    check(
+      org && !org.suspended && org.workspaceMode !== "SANDBOX",
+      "Choose an active live workspace",
+    );
     const role = resolveEffectiveRole(u, org);
     const policy = org.accessRules?.find((x) => x.userId === u.id);
     if (
@@ -93,20 +101,27 @@ export class MarketplaceController {
       (role === "founder" || role === "ca") &&
       (!policy || ["operations", "skus", "connectors"].every((k) => policy.write.includes(k)));
     if (write && !canWrite) throw new ForbiddenException("Founder or CA required");
-    return { organizationId, canWrite };
+    return { organizationId, canWrite, org };
   }
   private history(organizationId: string) {
     return this.db.findMany("marketplaceRuns", { organizationId }, { sort: { createdAt: -1 } });
   }
   @Get()
-  @ApiOperation({ summary: "Availability, SKU review and source health across quick-commerce feeds" })
+  @ApiOperation({
+    summary: "Availability, SKU review and source health across quick-commerce feeds",
+  })
   async read(@CurrentUser() u: User) {
     const { organizationId, canWrite } = await this.context(u);
     const history = await this.history(organizationId);
     const skus = await this.db.findMany("skus", { organizationId });
     const match = identityIndex(skus, history);
     const byPlatform = grants()[organizationId] || {};
+    const states = await this.db.findMany("collectionStates", { organizationId });
+    const state = (platform: QCommPlatform) => states.find((s) => s.platform === platform)?.payload;
     const done = new Set(history.map((r) => r.payload.replay).filter(Boolean));
+    const stale = (line: Line & { platform: QCommPlatform }) =>
+      Date.now() - Date.parse(line.observed) >
+      Math.min(1440, state(line.platform)?.rules.stock ?? 1440) * 60000;
     const rows = [...latest(history).values()].map((l) => ({
       ...l,
       stale: stale(l),
@@ -129,7 +144,13 @@ export class MarketplaceController {
               .filter((l) => !match(l, r.platform))
               .map((l) => [
                 l.listing,
-                { listing: l.listing, pack: l.pack, variant: l.variant, title: l.title, ean: l.ean },
+                {
+                  listing: l.listing,
+                  pack: l.pack,
+                  variant: l.variant,
+                  title: l.title,
+                  ean: l.ean,
+                },
               ]),
           ).values(),
         ],
@@ -145,11 +166,20 @@ export class MarketplaceController {
         const g = byPlatform[platform],
           runs = history.filter((r) => r.platform === platform && r.payload.status !== "Mapped");
         const feed = runs.find((r) => r.source === g?.kind);
+        const schedule = state(platform)?.sources.stock?.schedule;
         const current = rows.filter((l) => l.platform === platform);
         return {
           platform,
           kind: g?.kind,
-          minutes: g?.minutes,
+          minutes: !g
+            ? undefined
+            : schedule
+              ? schedule.enabled
+                ? schedule.minutes
+                : undefined
+              : g.owner
+                ? g.minutes
+                : undefined,
           latest: feed?.payload.status || runs[0]?.payload.status,
           lastSuccess: runs.find((r) => r.payload.status === "Success")?.createdAt,
           count: current.length,
@@ -173,7 +203,20 @@ export class MarketplaceController {
         .map((r) => ({
           id: r.id,
           rows: r.payload.lines.map(
-            ({ listing, pin, store, observed, status, qty, price, mrp, sku, variant, pack, title }) => ({
+            ({
+              listing,
+              pin,
+              store,
+              observed,
+              status,
+              qty,
+              price,
+              mrp,
+              sku,
+              variant,
+              pack,
+              title,
+            }) => ({
               listing,
               pin,
               store,
@@ -193,6 +236,29 @@ export class MarketplaceController {
         })),
     };
   }
+  @Get("collection")
+  @ApiOperation({ summary: "Read marketplace schedules, freshness history and coverage gaps" })
+  async health(@CurrentUser() u: User) {
+    const { org } = await this.context(u);
+    return this.collection.read(u, org);
+  }
+  @Post("collection")
+  @ApiOperation({ summary: "Collect a marketplace feed or update its schedule and coverage rules" })
+  @ApiZodBody(controls, {
+    description: "Use the current platform revision for schedule and coverage changes.",
+    example: { action: "sync", platform: "Blinkit", stream: "shelf" },
+  })
+  @Roles("founder", "ca")
+  async configure(@CurrentUser() u: User, @Body() raw: unknown) {
+    await this.context(u, true);
+    const parsed = controls.safeParse(raw);
+    check(parsed.success, "Check the marketplace, interval, threshold and settings revision.");
+    const a = parsed.data;
+    if (a.action === "sync")
+      return this.collection.run(u, a.platform, a.stream, this.stock, false, true);
+    return this.collection.update(u, a);
+  }
+  private stock = (u: User, platform: QCommPlatform) => this.ingest(u, { kind: "pull", platform });
   @Post()
   @Roles("founder", "ca")
   @ApiOperation({
@@ -201,13 +267,23 @@ export class MarketplaceController {
   async write(@CurrentUser() u: User, @Body() raw: unknown) {
     const parsed = command.safeParse(raw);
     check(parsed.success, "Choose a marketplace and a valid source");
-    const a = parsed.data,
-      platform = a.platform;
+    if (parsed.data.kind === "pull") {
+      await this.context(u, true);
+      return this.collection.run(u, parsed.data.platform, "stock", this.stock);
+    }
+    return this.ingest(u, parsed.data);
+  }
+  private async ingest(u: User, a: z.infer<typeof command>) {
+    const platform = a.platform;
     const { organizationId } = await this.context(u, true);
     const db = this.db;
     const g = grants()[organizationId]?.[platform];
     const source =
-      a.kind === "pull" ? g?.kind || "api" : a.kind === "csv" && a.supplier ? "supplier CSV" : a.kind;
+      a.kind === "pull"
+        ? g?.kind || "api"
+        : a.kind === "csv" && a.supplier
+          ? "supplier CSV"
+          : a.kind;
     const base = () => ({
       id: randomUUID(),
       platform,
@@ -220,9 +296,15 @@ export class MarketplaceController {
     const prev = runs.find((r) => r.source === source && r.platform === platform);
     if (a.kind === "pull" && prev?.payload.retryAt && prev.payload.retryAt > Date.now())
       throw new RateLimit(prev.payload.retryAt);
+    const sourceKey = g && a.kind === "pull" ? sha256Hex(g.url) : undefined;
     const checkpoint = (rs: FeedRun[]) =>
-      rs.find((r) => r.platform === platform && r.source === source && r.payload.status === "Success")
-        ?.payload.cursor;
+      rs.find(
+        (r) =>
+          r.platform === platform &&
+          r.source === source &&
+          r.payload.sourceKey === sourceKey &&
+          r.payload.status === "Success",
+      )?.payload.cursor;
     let csv = "",
       cursor: string | undefined;
     try {
@@ -246,7 +328,10 @@ export class MarketplaceController {
         await this.context(u, true);
         const journal = await this.history(organizationId);
         if (a.kind === "pull")
-          check(checkpoint(journal) === checkpoint(runs), "Feed advanced. Refresh before retrying.");
+          check(
+            checkpoint(journal) === checkpoint(runs),
+            "Feed advanced. Refresh before retrying.",
+          );
         const run = base();
         const skus = await db.findMany("skus", { organizationId });
         let lines = incoming,
@@ -330,7 +415,7 @@ export class MarketplaceController {
               ...run,
               payload: { status: "Review", message, lines: resolved, digest },
             });
-          return { message };
+          return { message, review: true };
         }
         const current = latest(journal);
         const previousKeys = new Set(
@@ -405,7 +490,7 @@ export class MarketplaceController {
         let updates = 0;
         for (const l of changed) {
           if (
-            stale(l) ||
+            Date.now() - Date.parse(l.observed) > 86400000 ||
             !l.store ||
             !l.pin ||
             l.qty == null ||
@@ -486,6 +571,7 @@ export class MarketplaceController {
             digest,
             lines: changed,
             cursor,
+            sourceKey,
             replay,
             missing,
           },
@@ -513,11 +599,7 @@ export class MarketplaceController {
   private timer?: NodeJS.Timeout;
   private busy = false;
   onModuleInit() {
-    if (
-      process.env.NODE_ENV !== "test" &&
-      process.env.CONNECTOR_SCHEDULER !== "off" &&
-      process.env.MARKETPLACE_FEEDS_JSON
-    ) {
+    if (process.env.NODE_ENV !== "test" && process.env.CONNECTOR_SCHEDULER !== "off") {
       this.timer = setInterval(
         () => void this.tick().catch(() => Logger.warn("Check marketplace feed configuration")),
         60000,
@@ -532,36 +614,7 @@ export class MarketplaceController {
     if (this.busy) return;
     this.busy = true;
     try {
-      for (const [organizationId, config] of Object.entries(grants())) {
-        for (const platform of platforms) {
-          const g = config[platform];
-          if (!g?.minutes || !g.owner) continue;
-          try {
-            const org = await this.db.findOne("organizations", {
-              id: organizationId,
-              ownerUserId: g.owner,
-            });
-            const user = await this.db.findOne("users", { id: g.owner });
-            if (
-              !org ||
-              !user ||
-              org.suspended ||
-              (process.env.FINANCE_REQUIRE_MFA === "on" && !user.factor)
-            )
-              continue;
-            const last = (await this.history(organizationId)).find(
-              (r) => r.platform === platform && r.source === g.kind,
-            );
-            if (last && Date.parse(last.createdAt) + g.minutes * 60000 > Date.now()) continue;
-            await this.write(
-              { ...user, activeOrganizationId: organizationId },
-              { kind: "pull", platform },
-            );
-          } catch {
-            Logger.warn("Marketplace sync skipped or failed for " + platform);
-          }
-        }
-      }
+      await this.collection.tick(this.stock);
     } finally {
       this.busy = false;
     }

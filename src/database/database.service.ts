@@ -1,4 +1,4 @@
-import {MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel,GrowthKeywordModel,GrowthRankObservationModel,GrowthPriceObservationModel,GrowthAdUploadModel,GrowthAdRecordModel,GrowthAdActionModel,GrowthManagedAdsConfigModel} from "./mongo.schemas"
+import {CollectionStateModel,MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel,GrowthKeywordModel,GrowthRankObservationModel,GrowthPriceObservationModel,GrowthAdUploadModel,GrowthAdRecordModel,GrowthShelfActionModel,GrowthAdActionModel,GrowthManagedAdsConfigModel} from "./mongo.schemas"
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
@@ -99,7 +99,7 @@ const EMPTY_DB: DatabaseSchema = {
   statutoryFilings: [],
   erpConnections: [],
   aiDecisions: [],
-  financialChecks:[],tickets:[],platformEvents:[],benchmarkEvents:[],marketplaceRuns:[],commerceEvents:[],revenueEvents:[],successEvents:[],actionEvents: [],
+  financialChecks:[],tickets:[],platformEvents:[],benchmarkEvents:[],marketplaceRuns:[],collectionStates:[],commerceEvents:[],revenueEvents:[],successEvents:[],actionEvents: [],
   marketEvents: [],
   operationsEvents: [],
   supplyEvents: [],
@@ -127,6 +127,7 @@ const EMPTY_DB: DatabaseSchema = {
   growthPriceObservations: [],
   growthAdUploads: [],
   growthAdRecords: [],
+  growthShelfActions: [],
   growthAdActions: [],
   growthManagedAdsConfigs: [],
 };
@@ -161,9 +162,10 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   growthPriceObservations: GrowthPriceObservationModel,
   growthAdUploads: GrowthAdUploadModel,
   growthAdRecords: GrowthAdRecordModel,
+  growthShelfActions: GrowthShelfActionModel,
   growthAdActions: GrowthAdActionModel,
   growthManagedAdsConfigs: GrowthManagedAdsConfigModel,
-  financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,marketplaceRuns:MarketplaceRunModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
+  financialChecks:FinancialCheckModel,tickets:TicketModel,platformEvents:PlatformEventModel,benchmarkEvents:BenchmarkEventModel,marketplaceRuns:MarketplaceRunModel,collectionStates:CollectionStateModel,commerceEvents:CommerceEventModel,revenueEvents:RevenueEventModel,successEvents:SuccessEventModel,actionEvents: ActionEventModel,
   marketEvents: MarketEventModel,
   operationsEvents: OperationsEventModel,
   supplyEvents: SupplyEventModel,
@@ -363,7 +365,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       adExecutionLogs: parsed.adExecutionLogs ?? [],
       statutoryFilings: parsed.statutoryFilings ?? [],
       erpConnections: parsed.erpConnections ?? [],
-      financialChecks:parsed.financialChecks??[],tickets:parsed.tickets??[],platformEvents:parsed.platformEvents??[],benchmarkEvents:parsed.benchmarkEvents??[],marketplaceRuns:parsed.marketplaceRuns??[],commerceEvents:parsed.commerceEvents??[],revenueEvents:parsed.revenueEvents??[],successEvents:parsed.successEvents??[],actionEvents: parsed.actionEvents ?? [],
+      financialChecks:parsed.financialChecks??[],tickets:parsed.tickets??[],platformEvents:parsed.platformEvents??[],benchmarkEvents:parsed.benchmarkEvents??[],marketplaceRuns:parsed.marketplaceRuns??[],collectionStates:parsed.collectionStates??[],commerceEvents:parsed.commerceEvents??[],revenueEvents:parsed.revenueEvents??[],successEvents:parsed.successEvents??[],actionEvents: parsed.actionEvents ?? [],
       marketEvents: parsed.marketEvents ?? [],
       operationsEvents: parsed.operationsEvents ?? [],
       supplyEvents: parsed.supplyEvents ?? [],
@@ -392,6 +394,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       growthPriceObservations: parsed.growthPriceObservations ?? [],
       growthAdUploads: parsed.growthAdUploads ?? [],
       growthAdRecords: parsed.growthAdRecords ?? [],
+      growthShelfActions: parsed.growthShelfActions ?? [],
       growthAdActions: parsed.growthAdActions ?? [],
       growthManagedAdsConfigs: parsed.growthManagedAdsConfigs ?? [],
     };

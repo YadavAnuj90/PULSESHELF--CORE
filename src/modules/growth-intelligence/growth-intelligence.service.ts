@@ -1,3 +1,5 @@
+import { saveShelfAction, type ShelfCommand } from "./shelf-actions";
+import type { ShelfFilters } from "./digital-shelf";
 import { growthOverview } from "./growth-overview";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { growthScope, requireGrowthSandbox } from "./growth-scope";
@@ -52,7 +54,16 @@ export class GrowthIntelligenceService {
   async overview(user: User) {
     return this.db.readSnapshot(async () => {
       const { org } = await this.resolveOrgBrand(user);
-      return growthOverview(this.db, org, resolveEffectiveRole(user, org));
+      const policy = org.accessRules?.find((r) => r.userId === user.id);
+      return growthOverview(
+        this.db,
+        org,
+        resolveEffectiveRole(user, org),
+        !policy ||
+          ["connectors/marketplace", "connectors", "operations", "skus", "growth/ads"].every((k) =>
+            policy.read.includes(k),
+          ),
+      );
     });
   }
 
@@ -228,21 +239,57 @@ export class GrowthIntelligenceService {
     return this.persistBatch(organizationId, batch);
   }
 
-  async getSearchRankDashboard(
-    user: User,
-    filters?: { platform?: string; city?: string; keyword?: string },
-  ) {
+  private async shelfData(user: User, filters?: ShelfFilters) {
     const { organizationId, ownBrandName } = await this.resolveOrgBrand(user);
-    const [watchlist, observations] = await Promise.all([
-      this.db.findMany("growthKeywords", { organizationId }),
-      this.db.findMany("growthRankObservations", { organizationId }),
-    ]);
+    const watchlist = await this.db.findMany("growthKeywords", { organizationId });
+    const observations = await this.db.findMany("growthRankObservations", { organizationId });
+    const states = await this.db.findMany("collectionStates", { organizationId });
+    const freshness = Object.fromEntries(states.map((s) => [s.platform, s.payload.rules?.rank]));
     return {
-      ok: true,
+      organizationId,
       ownBrandName,
       watchlist,
-      ...computeSearchRankDashboard({ ownBrandName, watchlist, observations, filters }),
+      dashboard: computeSearchRankDashboard({
+        ownBrandName,
+        watchlist,
+        observations,
+        filters,
+        freshness,
+      }),
     };
+  }
+
+  async getSearchRankDashboard(user: User, filters?: ShelfFilters) {
+    return this.db.readSnapshot(async () => {
+      const { organizationId, ownBrandName, watchlist, dashboard } = await this.shelfData(
+        user,
+        filters,
+      );
+      const scopes = new Set(dashboard.rankCells.map((c) => c.scope));
+      const actions = (await this.db.findMany("growthShelfActions", { organizationId }))
+        .filter((a) => scopes.has(a.scope))
+        .sort((a, b) => b.payload.created.at.localeCompare(a.payload.created.at))
+        .map(({ id, scope, revision, payload }) => ({ id, scope, revision, ...payload }));
+      return { ok: true, ownBrandName, watchlist, actions, ...dashboard };
+    });
+  }
+
+  async changeShelfAction(user: User, cmd: ShelfCommand) {
+    const driver = this.db.driverInfo;
+    if (driver.activeDriver === "mongodb" && !driver.transactionsEnabled)
+      throw new BadRequestException("Shelf actions require MongoDB transactions.");
+    return this.db.runTransaction(async () => {
+      await this.db.lockFinance(user.activeOrganizationId!);
+      const { organizationId, dashboard } = await this.shelfData(user);
+      const { id, revision, payload } = await saveShelfAction(
+        this.db,
+        organizationId,
+        user.id,
+        cmd,
+        dashboard.rankCells,
+      );
+      return { ok: true, id, revision, status: payload.status };
+    });
   }
 
   async getPricingDashboard(
@@ -270,50 +317,26 @@ export class GrowthIntelligenceService {
    * ad performance with organic rank slips and competitor sponsored bidding pressure.
    */
   async getKeywordCompetitiveSignals(user: User) {
-    const { organizationId, ownBrandName } = await this.resolveOrgBrand(user);
-    const [watchlist, observations] = await Promise.all([
-      this.db.findMany("growthKeywords", { organizationId }),
-      this.db.findMany("growthRankObservations", { organizationId }),
-    ]);
-    const rankDash = computeSearchRankDashboard({ ownBrandName, watchlist, observations });
-
-    const groups = new Map<string, typeof observations>();
-    for (const o of observations) {
-      const k = `${o.platform}|${o.city.toLowerCase()}|${o.normalizedKeyword}`;
-      const list = groups.get(k);
-      if (list) list.push(o);
-      else groups.set(k, [o]);
-    }
-
-    const signals = rankDash.rankCells.map((cell) => {
-      const key = `${cell.platform}|${cell.city.toLowerCase()}|${cell.normalizedKeyword}`;
-      const rows = groups.get(key) ?? [];
-      const latestDay = cell.observedAt.slice(0, 10);
-      const dayRows = rows.filter((r) => r.observedAt.slice(0, 10) === latestDay);
-      const competitorSponsoredBrands = new Set(
-        dayRows
-          .filter(
-            (r) =>
-              !r.isOwnBrand &&
-              (r.slotType === "SPONSORED" || (r.sponsoredRank !== null && r.sponsoredRank <= 5)) &&
-              r.slotPosition <= 6,
-          )
-          .map((r) => r.brandName.toLowerCase()),
-      );
-      return {
-        platform: cell.platform,
-        city: cell.city,
-        keyword: cell.keyword,
-        normalizedKeyword: cell.normalizedKeyword,
-        skuCode: cell.skuCode,
-        organicRank: cell.organicRank,
-        sponsoredRank: cell.sponsoredRank,
-        inFold1: cell.inFold1,
-        delta7d: cell.delta7d,
-        rankDropTriggered: cell.rankDropTriggered,
-        competitorSponsoredCount: competitorSponsoredBrands.size,
-      };
-    });
+    const { ownBrandName, watchlist, dashboard: rankDash } = await this.shelfData(user);
+    // Campaigns are city-wide. A single PIN cannot establish an uncontested
+    // city ranking when other observed PINs disagree.
+    const signals = rankDash.rankCells
+      .filter((cell) => cell.score !== null)
+      .map((cell) => {
+        return {
+          platform: cell.platform,
+          city: cell.city,
+          keyword: cell.keyword,
+          normalizedKeyword: cell.normalizedKeyword,
+          skuCode: cell.skuCode,
+          organicRank: cell.organicRank,
+          sponsoredRank: cell.sponsoredRank,
+          inFold1: cell.inFold1,
+          delta7d: cell.delta7d,
+          rankDropTriggered: cell.rankDropTriggered,
+          competitorSponsoredCount: cell.sponsoredRivals,
+        };
+      });
 
     return {
       ok: true,
@@ -326,7 +349,7 @@ export class GrowthIntelligenceService {
   async exportCsv(
     user: User,
     type: "search-rank" | "pricing",
-    filters?: { platform?: string; city?: string; keyword?: string; sku?: string },
+    filters?: ShelfFilters & { sku?: string },
   ): Promise<{ fileName: string; csv: string }> {
     if (type === "pricing") {
       const dash = await this.getPricingDashboard(user, filters);

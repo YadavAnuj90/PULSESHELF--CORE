@@ -16,7 +16,14 @@ export function directory() {
   ));
 }
 export function place(pin: string) {
-  const [state, district, area, lat, lng, offices] = directory()[pin] || ["", "", "", null, null, []];
+  const [state, district, area, lat, lng, offices] = directory()[pin] || [
+    "",
+    "",
+    "",
+    null,
+    null,
+    [],
+  ];
   return { pin, state, district, area, lat, lng, offices };
 }
 let points: number[][] | undefined;
@@ -159,6 +166,7 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
     restocked = 0,
     recoveryTime = 0,
     latestRestock: number | undefined;
+  const intervals: { start: number; end: number; dailyPaisa: number }[] = [];
   let lost = 0,
     priced = 0;
   for (let i = 0; i < timeline.length; i++) {
@@ -166,7 +174,10 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
       next = timeline[i + 1],
       prev = timeline[i - 1];
     if (prev && prev.at + prev.ttl < r.at) began = undefined;
-    const duration = Math.max(0, Math.min(now, r.at + r.ttl, next?.at ?? now) - Math.max(start, r.at));
+    const duration = Math.max(
+      0,
+      Math.min(now, r.at + r.ttl, next?.at ?? now) - Math.max(start, r.at),
+    );
     if (available(r.status) || r.status === "OOS") covered += duration;
     if (r.status === "OOS") {
       if (began === undefined) {
@@ -175,7 +186,14 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
       }
       oos += duration;
       if (rate && r.price) {
-        lost += (rate * r.price * duration) / day;
+        const dailyPaisa = Math.round(rate * r.price);
+        if (duration > 0)
+          intervals.push({
+            start: Math.max(start, r.at),
+            end: Math.max(start, r.at) + duration,
+            dailyPaisa,
+          });
+        lost += (dailyPaisa * duration) / day;
         priced += duration;
       }
     } else {
@@ -212,13 +230,16 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
   return {
     ...current,
     previous: point(start).status,
-    observations: timeline.filter((r) => r.at >= start && (available(r.status) || r.status === "OOS")).length,
+    observations: timeline.filter(
+      (r) => r.at >= start && (available(r.status) || r.status === "OOS"),
+    ).length,
     episodes,
     oos,
     covered,
     restocked,
     latestRestock,
     meanRestock: restocked ? Math.round(recoveryTime / restocked) : null,
+    intervals: priced === oos ? intervals : [],
     lost: oos && priced === oos ? Math.round(lost) : null,
     exposure,
     history: timeline
@@ -237,6 +258,7 @@ export function intelligence(
   now: number,
   days: number,
   finance: boolean,
+  freshness: Partial<Record<QCommPlatform, number>> = {},
 ) {
   type Series = {
     pin: string;
@@ -274,7 +296,13 @@ export function intelligence(
     if (p.kind === "stock")
       byId
         .get(p.monitor)
-        ?.readings.push({ at: Date.parse(p.at), status: p.status, qty: p.qty, source: p.source, ttl });
+        ?.readings.push({
+          at: Date.parse(p.at),
+          status: p.status,
+          qty: p.qty,
+          source: p.source,
+          ttl,
+        });
   }
   for (const run of runs) {
     if (run.payload.status !== "Success") continue;
@@ -295,7 +323,13 @@ export function intelligence(
     .map((s) => {
       const { pin, platform, sku, store, monitor: m } = s;
       const location = place(pin);
-      const metrics = analyse(s.readings, m?.dailyRunRate, now, days);
+      const limit = (freshness[platform] ?? 1440) * 60000;
+      const metrics = analyse(
+        s.readings.map((r) => ({ ...r, ttl: Math.min(limit, r.ttl) })),
+        m?.dailyRunRate,
+        now,
+        days,
+      );
       const priority =
         (
           {

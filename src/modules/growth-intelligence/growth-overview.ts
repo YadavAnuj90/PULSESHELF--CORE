@@ -1,3 +1,4 @@
+import { coverage } from "../connectors/coverage";
 import type { Organization } from "../../database/database.types";
 import type { DatabaseService } from "../../database/database.service";
 import { safe } from "../../common/finance";
@@ -5,10 +6,15 @@ import { summary } from "../simulator/pin-intelligence";
 import { computePricingDashboard, computeSearchRankDashboard } from "./growth-intelligence.engine";
 import { availabilityForGrowth, growthScope } from "./growth-scope";
 
-export async function growthOverview(db: DatabaseService, org: Organization, role: string) {
+export async function growthOverview(
+  db: DatabaseService,
+  org: Organization,
+  role: string,
+  showCollection = true,
+) {
   const f = { organizationId: growthScope(org) };
   const showLocations = role !== "agency" && org.workspaceMode !== "SANDBOX";
-  const [stock, watchlist, ranks, prices, ads, queue, skuCount] = await Promise.all([
+  const [stock, watchlist, ranks, prices, ads, queue, skuCount, states] = await Promise.all([
     showLocations ? availabilityForGrowth(db, org) : null,
     db.findMany("growthKeywords", f),
     db.findMany("growthRankObservations", f),
@@ -20,9 +26,10 @@ export async function growthOverview(db: DatabaseService, org: Organization, rol
       { sort: { estimatedMonthlyImpactPaise: -1 } },
     ),
     db.count("skus", { organizationId: org.id }),
+    showLocations && showCollection ? db.findMany("collectionStates", f) : [],
   ]);
   const ownBrandName = org.name;
-  const rank = computeSearchRankDashboard({ ownBrandName, watchlist, observations: ranks });
+  const rank = computeSearchRankDashboard({ ownBrandName, watchlist, observations: ranks, freshness:Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.rank])) });
   const price = computePricingDashboard({ observations: prices });
   const pins = stock?.pins ?? [];
   const latest = (values: string[]) =>
@@ -81,11 +88,11 @@ export async function growthOverview(db: DatabaseService, org: Organization, rol
       detail: queue.length + " ad recommendations awaiting review",
       href: "/growth/ads?tab=actions",
     });
-  const slip = rank.losingRank[0];
+  const slip = rank.losingRank.find(c=>!c.stale);
   if (slip)
     tasks.push({
       title: "Investigate rank loss for “" + slip.keyword + "”",
-      detail: [slip.platform, slip.city, slip.organicDisplay].join(" · "),
+      detail: [slip.platform, slip.city, slip.pinCode, slip.organicDisplay].join(" · "),
       href: "/growth/search-rank",
     });
   const signal = price.signals[0];
@@ -111,7 +118,27 @@ export async function growthOverview(db: DatabaseService, org: Organization, rol
     { title: "Compare prices", href: "/growth/pricing", done: !!prices.length },
     { title: "Import an ad report", href: "/growth/ads", done: !!ads.length },
   ];
+  const health =
+    showLocations && showCollection
+      ? coverage({ stock, watchlist, ranks, prices, ads, states })
+      : null;
   return {
+    dataHealth: health
+      ? {
+          expected: health.reduce((n, h) => n + h.rows.length, 0),
+          gaps: health.reduce((n, h) => n + h.gaps, 0),
+          stale: health.flatMap((h) => h.byKind).filter((k) => k.stale).length,
+          below: health.filter((h) => h.below).length,
+          failed: states
+            .flatMap((s) => Object.values(s.payload.sources))
+            .filter(
+              (s) =>
+                s?.outcome === "Failed" ||
+                s?.outcome === "Review" ||
+                (s?.lease && s.lease.until <= Date.now()),
+            ).length,
+        }
+      : null,
     tasks,
     channels,
     steps: role === "agency" ? [] : steps,
@@ -126,8 +153,8 @@ export async function growthOverview(db: DatabaseService, org: Organization, rol
         }
       : null,
     search: {
-      latest: latest(ranks.map((r) => r.observedAt)),
-      share: ranks.length ? rank.summary.ownTop10SharePct : null,
+      latest: latest(rank.rankCells.map((r) => r.observedAt)),
+      share: rank.shelf.totals.top10Slots ? rank.summary.ownTop10SharePct : null,
       drops: rank.summary.rankDropAlertsCount,
       keywords: watchlist.length,
       rank: rank.summary.avgOrganicRank,

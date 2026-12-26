@@ -1094,6 +1094,7 @@ export interface GrowthRankObservationRecord {
   sponsoredRank: number | null;
   slotPosition: number;
   slotType: "ORGANIC" | "SPONSORED";
+  stockKnown?: boolean;
   inStock: boolean;
   mrpPaisa: number;
   sellingPricePaisa: number;
@@ -1131,6 +1132,7 @@ export interface GrowthPriceObservationRecord {
 export type GrowthAdPlatform = "Blinkit" | "Zepto" | "Instamart" | "BigBasket";
 
 export type GrowthAdSourceKind =
+  | "AUTHORIZED_FEED"
   | "PORTAL_CSV_XLSX"
   | "INBOUND_EMAIL_SYNC"
   | "DEMO_SANDBOX_SEED";
@@ -1249,6 +1251,7 @@ export interface GrowthManagedAdsConfigRecord {
 export interface DatabaseSchema {
   growthAdUploads: GrowthAdUploadBatchRecord[];
   growthAdRecords: GrowthAdPerformanceRecord[];
+  growthShelfActions: import("../modules/growth-intelligence/shelf-actions").ShelfAction[];
   growthAdActions: GrowthAdActionRecord[];
   growthManagedAdsConfigs: GrowthManagedAdsConfigRecord[];
   growthKeywords: GrowthKeywordWatchlistRecord[];
@@ -1258,6 +1261,7 @@ export interface DatabaseSchema {
   financialChecks:import("../modules/auth/assurance.service").CheckRun[];
   platformEvents: import("../modules/auth/platform").PlatformEvent[];
   benchmarkEvents: import("../modules/profitability/benchmarks").BenchmarkEvent[];
+  collectionStates: import("../modules/connectors/coverage").CollectionState[];
   marketplaceRuns: import("../modules/connectors/marketplace").FeedRun[];
   commerceEvents: import("../modules/connectors/commerce").CommerceEvent[];
   revenueEvents: import("../modules/reconciliation/revenue.controller").RevenueEvent[];

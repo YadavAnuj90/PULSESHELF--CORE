@@ -19,21 +19,23 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
     );
     await page.setViewportSize({ width: 1366, height: 920 });
   };
-  await go("/");
-  await wait("Sample data");
-  await capture("landing");
-  await button("Prices").click();
-  await wait("Which pack costs less?");
-  await button("Ads").click();
-  await wait("3.5×");
-  await mobile("landing");
-  await wait("What needs attention this week?");
-  await page.getByText("Explore finance, reconciliation and revenue recovery").click();
-  await page.locator("#simulator").waitFor();
-  await go("/pricing");
-  await page.getByRole("heading", { level: 1 }).first().waitFor();
-  await go("/product");
-  await page.getByText("Explore growth intelligence", { exact: true }).first().waitFor();
+  if (!process.argv.includes("--workspace-only")) {
+    await go("/");
+    await wait("Sample data");
+    await capture("landing");
+    await button("Prices").click();
+    await wait("Which pack costs less?");
+    await button("Ads").click();
+    await wait("3.5×");
+    await mobile("landing");
+    await wait("What needs attention this week?");
+    await page.getByText("Explore finance, reconciliation and revenue recovery").click();
+    await page.locator("#simulator").waitFor();
+    await go("/pricing");
+    await page.getByRole("heading", { level: 1 }).first().waitFor();
+    await go("/product");
+    await page.getByText("Explore growth intelligence", { exact: true }).first().waitFor();
+  }
   await go("/dashboard");
   await wait("Set up growth tracking");
   assert.equal(await page.getByText("Financial overview", { exact: true }).count(), 1);
@@ -47,10 +49,15 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
   await page.getByPlaceholder("Cities (required)").fill("Mumbai");
   await button("Save").click();
   await wait("Hero keyword saved to watchlist.");
+  const timestamp = new Date(Date.now() - 30000).toISOString();
   const sheet =
     fs.readFileSync("../PulseShelf-web/public/shelf-report-template.csv", "utf8") +
-    "Blinkit,Mumbai,400053,oats,Test Account,true,OATS,Oats,4,,4,ORGANIC,100,g,100,95,,2026-04-25T10:00:00.000Z,\n" +
-    "Blinkit,Mumbai,400053,oats,Brand B,false,OATS2,Oats,1,,1,ORGANIC,100,g,100,75,,2026-04-25T10:00:00.000Z,OATS";
+    "Blinkit,Mumbai,400053,oats,Test Account,true,OATS,Classic rolled oats,4,,4,ORGANIC,100,g,100,95,," +
+    timestamp +
+    ",,true\n" +
+    "Blinkit,Mumbai,400053,oats,Brand B,false,OATS2,Oats,1,,1,ORGANIC,100,g,100,75,," +
+    timestamp +
+    ",OATS,true";
   await page
     .locator("input[type=file]")
     .last()
@@ -59,6 +66,47 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
     .getByText(/Imported shelf.csv/)
     .first()
     .waitFor();
+  await button("Assign action").waitFor();
+  await page.getByLabel("Filter PIN").selectOption("400053");
+  await page.getByLabel("Filter category").selectOption("general");
+  await button("Shelf mix").click();
+  await wait("PIN reach");
+  await capture("shelf-mix");
+  await mobile("shelf-mix");
+  await button("Competitors").click();
+  await button("Watch brand").click();
+  assert.equal(await page.getByPlaceholder("Competitor brands").inputValue(), "Brand B");
+  await button("Save").click();
+  await button("Unwatch").waitFor();
+  await mobile("competitors");
+  await button("Discovery").click();
+  await button("Track idea").click();
+  assert.equal(
+    await page.getByPlaceholder("Keyword (e.g. protein bar)").inputValue(),
+    "classic rolled oats",
+  );
+  await button("Cancel").click();
+  await button("Opportunities").click();
+  await page.locator("summary").filter({ hasText: "Rank history" }).first().click();
+  await wait("Conflicts");
+  await button("Assign action").click();
+  await page.getByLabel("Owner", { exact: true }).fill("Growth team");
+  await page.getByLabel("Due date", { exact: true }).fill("2030-01-01");
+  await button("Save action").click();
+  await button("Mark applied").click();
+  await button("Measure outcome").waitFor();
+  assert(await button("Measure outcome").isDisabled());
+  const updated =
+    sheet.split("\n")[0] +
+    "\nBlinkit,Mumbai,400053,oats,Test Account,true,OATS,Classic rolled oats,2,,2,ORGANIC,100,g,100,95,," +
+    new Date().toISOString() +
+    ",,true";
+  await page
+    .locator("input[type=file]")
+    .last()
+    .setInputFiles({ name: "after.csv", mimeType: "text/csv", buffer: Buffer.from(updated) });
+  await button("Measure outcome").click();
+  await page.getByText(/Rank change \+2/).waitFor();
   await mobile("search");
   await go("/growth/pricing");
   await page
@@ -131,12 +179,24 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
     await page.evaluate((t) => sessionStorage.setItem("qa-role-token", t), token);
     await go("/dashboard");
     await wait("Marketplace coverage");
+    if (role !== "agency_buyer") {
+      await go("/growth/collection");
+      await wait("Coverage by dataset");
+      await page.getByText("Coverage settings", { exact: true }).click();
+      assert.equal(await button("Save coverage").count(), role === "ca" ? 1 : 0);
+    } else {
+      assert.equal(await page.locator('a[href="/growth/collection"]').count(), 0);
+    }
     await go("/growth/ads");
     await wait("Spend by marketplace");
     assert.equal(await button("Import CSV or XLSX").count(), role === "agency_buyer" ? 0 : 1);
     assert.equal(await button("Managed ads").count(), role === "ops" ? 0 : 1);
     await go("/growth/search-rank");
     await wait("Top-20 Share of Shelf");
+    await button("Actions (1)").click();
+    await page.getByText(/Rank change \+2/).waitFor();
+    await button("Opportunities").click();
+    assert.equal(await button("Assign action").count(), role === "agency_buyer" ? 0 : 1);
     assert.equal(await button("Track Keyword").count(), role === "agency_buyer" ? 0 : 1);
     await go("/growth/pricing");
     await page
@@ -148,6 +208,6 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
   }
   assert.deepEqual(errors, []);
   console.log(
-    "Growth preview, setup, rank, pricing, ads, managed fees, PDF, financial overview, mobile and four roles passed.",
+    "Growth workspace setup, collection permissions, rank, pricing, ads, managed fees, PDF, financial overview, mobile and four roles passed.",
   );
 };

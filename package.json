@@ -18,6 +18,7 @@
     "test:alerts-ui": "node scripts/marketplace-ui.cjs --alerts",
     "test:stores-ui": "node scripts/marketplace-ui.cjs --stores",
     "test:pins-ui": "node scripts/marketplace-ui.cjs --pins",
+    "test:collection-ui": "node scripts/marketplace-ui.cjs --collection",
     "test:growth-ui": "node scripts/marketplace-ui.cjs --growth",
     "test:marketplace-ui": "node scripts/marketplace-ui.cjs",
     "test:operations-ui": "node scripts/operations-ui.cjs",

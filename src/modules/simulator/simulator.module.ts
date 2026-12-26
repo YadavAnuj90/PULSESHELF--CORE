@@ -1,3 +1,6 @@
+import {GrowthIntelligenceModule} from "../growth-intelligence/growth-intelligence.module";
+import {GrowthAdsModule} from "../growth-ads/growth-ads.module";
+import {CollectionService} from "../connectors/collection.service";
 import { DemandReplenishmentController } from "./demand-replenishment.controller";
 import { OmsEnterpriseController } from "./oms-enterprise.controller";
 import { WmsAdvancedController } from "./wms-advanced.controller";
@@ -13,7 +16,8 @@ import { SimulatorController } from "./simulator.controller";
 import { SimulatorService } from "./simulator.service";
 
 @Module({
+  imports:[GrowthIntelligenceModule,GrowthAdsModule],
   controllers: [DemandReplenishmentController, OmsEnterpriseController, WmsAdvancedController, StockoutAutomationController, StoreController,PinController,MarketplaceController,SimulatorController, SupplyController, OperationsController,ShippingController],
-  providers: [SimulatorService, SupplyController],
+  providers: [CollectionService, SimulatorService, SupplyController],
 })
 export class SimulatorModule {}

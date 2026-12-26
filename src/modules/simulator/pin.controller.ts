@@ -116,6 +116,7 @@ export class PinController {
       const f = { organizationId };
       const monitors = await this.db.findMany("pinCodeMonitors", { ...f, enabled: true });
       const runs = await this.db.findMany("marketplaceRuns", f);
+      const states = await this.db.findMany("collectionStates", f);
       const events = await this.db.findMany("operationsEvents", f, { sort: { sequence: 1 } });
       const now = Date.now(),
         days = Number(window || 7);
@@ -127,6 +128,7 @@ export class PinController {
         now,
         days,
         finance,
+        Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.stock])),
       );
       const config = setup(events);
       const locations = [

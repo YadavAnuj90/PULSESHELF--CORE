@@ -1,3 +1,4 @@
+import { demandIndex, type ForecastLocation } from "./availability-forecast";
 import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { paisa, safe } from "../../common/finance";
@@ -281,7 +282,7 @@ export type StockoutIncidentRecord = {
   lastEscalatedAt: string | null;
   suppressedCount: number;
   lastSuppressedAt: string | null;
-  lastAlertByType?: Record<string, string>;
+  lastAlertByType?: Record<string, string | null>;
   overdue: boolean;
   rootCause: RootCauseRecord | null;
   evidence: EvidenceAttachment[];
@@ -321,6 +322,7 @@ export type AlertDeliveryLog = {
 };
 
 export type EvaluationSummary = {
+  dispatch?: boolean;
   id: string;
   ranAt: string;
   actor: string;
@@ -628,7 +630,10 @@ export function maskTarget(type: NotificationChannelType, raw: string): string {
   return t.slice(0, 24);
 }
 
-export function isChannelProviderConfigured(type: NotificationChannelType, targetRaw: string): boolean {
+export function isChannelProviderConfigured(
+  type: NotificationChannelType,
+  targetRaw: string,
+): boolean {
   switch (type) {
     case "IN_APP":
       return true;
@@ -797,12 +802,19 @@ export function evaluateStockoutAlerts(input: {
   rules: AlertRuleConfig;
   now?: number;
   includeFinance?: boolean;
+  freshness?: Partial<Record<QCommPlatform, number>>;
+  monitorMinutes?: number;
 }): {
+  projections: ForecastLocation[];
+  demand: ReturnType<typeof demandIndex>;
   alerts: StockoutAlertItem[];
   verifiedRestocks: Map<string, { observedAt: string; qty: number; source: string }>;
 } {
   const now = input.now ?? Date.now();
   const includeFinance = input.includeFinance ?? true;
+  const demand = demandIndex(input.history, now);
+  const projections: ForecastLocation[] = [];
+  const projectionByLocation = new Map<string, ForecastLocation>();
   const skuMap = new Map(input.skus.map((s) => [norm(s.internalSku), s]));
   const staleMs = input.rules.staleThresholdMinutes * 60_000;
   const alerts: StockoutAlertItem[] = [];
@@ -878,7 +890,12 @@ export function evaluateStockoutAlerts(input: {
     const skuKey = norm(params.sku);
     const skuObj = skuMap.get(skuKey);
     const productTitle = skuObj?.title || params.sku;
-    const locationKey = alertLocation(params.platform, params.pinCode, params.darkStoreCode, skuKey);
+    const locationKey = alertLocation(
+      params.platform,
+      params.pinCode,
+      params.darkStoreCode,
+      skuKey,
+    );
     const dedupKey = `${locationKey}|${params.alertType}`;
     const coverHours =
       params.coverHoursOverride !== undefined
@@ -900,28 +917,16 @@ export function evaluateStockoutAlerts(input: {
     const plan = proposal.get(key);
     const first = inventoryRisk && !counted.has(key);
     if (first) counted.add(key);
-    const recommendedReplenishmentUnits = !first
-      ? 0
-      : registered.has(id)
-        ? (plan?.allowed ?? 0)
-        : params.dailyRunRate > 0 && params.onHandUnits !== null
-          ? Math.max(
-              0,
-              Math.ceil(params.dailyRunRate * Math.max(7, params.safetyStockDays)) - params.onHandUnits,
-            )
-          : 0;
+    const forecast = projectionByLocation.get(locationKey);
+    const recommendedReplenishmentUnits = first ? (forecast?.recommend ?? 0) : 0;
     const guidance = !inventoryRisk
       ? ""
       : !first
         ? " Shared stock already counted for this store and SKU."
         : plan
-          ? " Transfer " +
-            (plan.allowed - plan.buy) +
-            ", source " +
-            plan.buy +
-            ", hold " +
-            plan.held +
-            "."
+          ? " Store allocation limit " +
+            plan.allowed +
+            " units. Check transfer and procurement splits before dispatch."
           : registered.has(id)
             ? " Check verified store balances and inbound supply before dispatch."
             : "";
@@ -1050,7 +1055,8 @@ export function evaluateStockoutAlerts(input: {
   }
   for (const m of [...points.values()].sort(
     (x, y) =>
-      Number(y.lastStatus === "OOS") - Number(x.lastStatus === "OOS") || idx(x).localeCompare(idx(y)),
+      Number(y.lastStatus === "OOS") - Number(x.lastStatus === "OOS") ||
+      idx(x).localeCompare(idx(y)),
   )) {
     const skuKey = norm(m.internalSku);
     const locationKey = idx(m);
@@ -1064,16 +1070,63 @@ export function evaluateStockoutAlerts(input: {
       balance?.source === "Conflicting evidence";
     const observedMs = m.lastCheckedAt ? Date.parse(m.lastCheckedAt) : NaN;
     const ageMs = Number.isFinite(observedMs) ? now - observedMs : Infinity;
+    const effectiveTtl = Math.min(
+      staleMs,
+      (input.freshness?.[m.platform] ?? 1440) * 60000,
+      (m.id && input.monitorMinutes ? input.monitorMinutes : 1440) * 60000,
+    );
     const isFresh =
       !hold &&
       m.lastStatus !== "UNKNOWN" &&
       Boolean(m.observationSource) &&
       ageMs >= 0 &&
-      ageMs <= staleMs &&
+      ageMs <= effectiveTtl &&
       Boolean(m.lastStatus);
     const storeRow = stockByStoreSku.get(`${m.platform}|${norm(m.darkStoreCode)}|${skuKey}`);
     const qty = m.lastOnHandEstimate ?? null;
-    const rate = m.dailyRunRate > 0 ? m.dailyRunRate : (storeRow?.dailyRunRate ?? 0);
+    const fallback = m.dailyRunRate > 0 ? m.dailyRunRate : (storeRow?.dailyRunRate ?? 0);
+    const stockKnown = isFresh && ["OOS", "IN_STOCK", "LOW_STOCK"].includes(m.lastStatus ?? "");
+    const allocation = proposal.get(storeSku(m));
+    const available = stockKnown ? (m.lastStatus === "OOS" ? 0 : qty) : null;
+    const forecast = demand.forecast({
+      platform: m.platform,
+      store: m.darkStoreCode,
+      sku: skuKey,
+      qty: available,
+      rate: fallback,
+      lead: site?.profile?.leadDays ?? 0,
+      safety: site?.profile?.safetyDays ?? m.safetyStockDays,
+      inbound: balance?.reportCurrent ? (balance.inbound ?? 0) : 0,
+      cap: site ? (allocation?.allowed ?? 0) : null,
+    });
+    const point: ForecastLocation = {
+      ...forecast,
+      locationKey,
+      platform: m.platform,
+      city: m.city,
+      store: m.darkStoreCode,
+      pin: m.pinCode,
+      sku: skuKey,
+      status: isFresh ? m.lastStatus! : "UNKNOWN",
+      qty: available,
+      observed: m.lastCheckedAt ?? null,
+      reason: hold
+        ? "Store balance on hold"
+        : !isFresh
+          ? "Refresh stock evidence"
+          : !stockKnown
+            ? "Check listing or serviceability"
+            : available === null
+              ? "Quantity missing"
+              : forecast.normal === null
+                ? "Add daily demand"
+                : forecast.cap !== null && forecast.need !== null && forecast.cap < forecast.need
+                  ? "Store allocation limited"
+                  : "",
+    };
+    projections.push(point);
+    projectionByLocation.set(locationKey, point);
+    const rate = forecast.week === null ? fallback : forecast.week / 7;
 
     if (!isFresh) {
       pushAlert({
@@ -1096,7 +1149,7 @@ export function evaluateStockoutAlerts(input: {
             : ageMs < 0
               ? "A future observation cannot verify stock."
               : m.lastCheckedAt
-                ? `Last verified reading is ${Math.round(ageMs / 60_000)}m old (SLA: ${input.rules.staleThresholdMinutes}m).`
+                ? `Last verified reading is ${Math.round(ageMs / 60_000)}m old (SLA: ${effectiveTtl / 60000}m).`
                 : "Monitor has no verified observation yet.",
         monitorId: m.id,
         coverHoursOverride: null,
@@ -1176,7 +1229,8 @@ export function evaluateStockoutAlerts(input: {
       const priorNonStock = [...prevHist].reverse().find((x) => x.status !== "IN_STOCK");
       const openInc = activeIncidentByLoc.get(locationKey);
       if (
-        (openInc && Date.parse(m.lastCheckedAt!) > Date.parse(openInc.reopenedAt ?? openInc.openedAt)) ||
+        (openInc &&
+          Date.parse(m.lastCheckedAt!) > Date.parse(openInc.reopenedAt ?? openInc.openedAt)) ||
         (priorNonStock && Date.parse(m.lastCheckedAt!) > Date.parse(priorNonStock.at))
       ) {
         pushAlert({
@@ -1198,7 +1252,7 @@ export function evaluateStockoutAlerts(input: {
       }
     }
 
-    const coverHours = rate > 0 && qty !== null ? (qty / rate) * 24 : null;
+    const coverHours = forecast.cover;
     if (coverHours !== null) {
       const predicted = classifyPredictedHorizon(coverHours);
       if (predicted) {
@@ -1215,11 +1269,15 @@ export function evaluateStockoutAlerts(input: {
           source: m.observationSource || "Monitor",
           observedAt: m.lastCheckedAt ?? null,
           statusRaw: status,
-          reason: `At ${rate.toFixed(1)} units/day, ${qty} units cover ~${Math.round(coverHours)}h.`,
+          reason: `${forecast.model} · ${qty} units cover ~${Math.round(coverHours)}h. ${forecast.confidence} confidence.`,
           monitorId: m.id,
           coverHoursOverride: Math.round(coverHours * 10) / 10,
         });
-      } else if (status === "LOW_STOCK" || coverHours <= input.rules.lowStockCoverHours) {
+      } else if (
+        status === "LOW_STOCK" ||
+        coverHours <= input.rules.lowStockCoverHours ||
+        (forecast.orderBy !== null && forecast.orderBy <= now)
+      ) {
         pushAlert({
           alertType: "LOW_STOCK_THRESHOLD",
           platform: m.platform,
@@ -1233,7 +1291,7 @@ export function evaluateStockoutAlerts(input: {
           source: m.observationSource || "Monitor",
           observedAt: m.lastCheckedAt ?? null,
           statusRaw: status,
-          reason: `Cover (${Math.round(coverHours)}h) is below threshold (${input.rules.lowStockCoverHours}h).`,
+          reason: `Review stock cover (${Math.round(coverHours)}h), threshold (${input.rules.lowStockCoverHours}h) and lead time (${forecast.lead} days).`,
           monitorId: m.id,
           coverHoursOverride: Math.round(coverHours * 10) / 10,
         });
@@ -1303,10 +1361,14 @@ export function evaluateStockoutAlerts(input: {
       (b.estimatedLostSalesPaisa ?? 0) - (a.estimatedLostSalesPaisa ?? 0),
   );
 
-  return { alerts, verifiedRestocks };
+  return { alerts, verifiedRestocks, projections, demand };
 }
 
-export function computeDueAt(openedMs: number, severity: AlertSeverity, rules: AlertRuleConfig): string {
+export function computeDueAt(
+  openedMs: number,
+  severity: AlertSeverity,
+  rules: AlertRuleConfig,
+): string {
   const hours =
     severity === "CRITICAL"
       ? rules.slaHours.CRITICAL
@@ -1431,21 +1493,24 @@ export async function dispatchChannelAlert(params: {
       if (ENV.whatsappToken && ENV.whatsappPhoneId && targetRaw) {
         const digits = targetRaw.replace(/\D/g, "");
         const to = digits.length === 10 ? `91${digits}` : digits;
-        const resp = await fetch(`https://graph.facebook.com/v20.0/${ENV.whatsappPhoneId}/messages`, {
-          method: "POST",
-          redirect: "error",
-          signal: AbortSignal.timeout(8000),
-          headers: {
-            Authorization: `Bearer ${ENV.whatsappToken}`,
-            "Content-Type": "application/json",
+        const resp = await fetch(
+          `https://graph.facebook.com/v20.0/${ENV.whatsappPhoneId}/messages`,
+          {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.timeout(8000),
+            headers: {
+              Authorization: `Bearer ${ENV.whatsappToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              messaging_product: "whatsapp",
+              to,
+              type: "text",
+              text: { body: messageText },
+            }),
           },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            to,
-            type: "text",
-            text: { body: messageText },
-          }),
-        });
+        );
         const json = (await resp.json().catch(() => ({}))) as {
           messages?: Array<{ id?: string }>;
           error?: { message?: string };
@@ -1470,9 +1535,15 @@ export async function dispatchChannelAlert(params: {
           signal: AbortSignal.timeout(8000),
           headers: {
             "Content-Type": "application/json",
-            ...(process.env.SMS_API_KEY ? { Authorization: `Bearer ${process.env.SMS_API_KEY}` } : {}),
+            ...(process.env.SMS_API_KEY
+              ? { Authorization: `Bearer ${process.env.SMS_API_KEY}` }
+              : {}),
           },
-          body: JSON.stringify({ to: targetRaw, message: messageText, organizationId: params.orgId }),
+          body: JSON.stringify({
+            to: targetRaw,
+            message: messageText,
+            organizationId: params.orgId,
+          }),
         });
         if (resp.ok) {
           status = "SENT_PROVIDER";
@@ -1516,7 +1587,8 @@ export async function dispatchChannelAlert(params: {
         body: JSON.stringify({
           "@type": "MessageCard",
           "@context": "http://schema.org/extensions",
-          themeColor: severity === "CRITICAL" ? "BE123C" : severity === "HIGH" ? "B45309" : "059669",
+          themeColor:
+            severity === "CRITICAL" ? "BE123C" : severity === "HIGH" ? "B45309" : "059669",
           summary: title,
           title,
           text: messageText.replace(/\n/g, "<br/>"),

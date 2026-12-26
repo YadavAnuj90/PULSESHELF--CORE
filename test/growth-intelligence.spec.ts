@@ -213,6 +213,7 @@ describe("Growth intelligence, advertising and founder overview", () => {
       ];
 
       const dash = computeSearchRankDashboard({
+        now: Date.parse("2026-12-20T10:00:00.000Z"),
         ownBrandName: "NutriPulse",
         watchlist: [watch],
         observations,
@@ -771,6 +772,61 @@ describe("Growth intelligence, advertising and founder overview", () => {
       expect(demo.channelMix.filter((c: { spendPaise: number }) => c.spendPaise)).toHaveLength(4);
       await req("post", "/api/workspace/sandbox", founderAuth, { action: "clear" }).expect(200);
       expect((await req("get", ads)).body.kpis.totalSpendPaise).toBe(295025);
+    });
+    it("records one action per PIN, enforces matched post-application evidence and isolates workspaces", async () => {
+      const route = base + "/search-rank";
+      const query = route + "?pin=560051&category=snacks";
+      const command = (body: object, token = founderAuth) => req("post", route + "/actions", token, body);
+      const feed = (position: number, skuCode = "BAR") =>
+        req("post", base + "/ingest/partner-feed", founderAuth, {
+          partnerName: "Shelf QA", batchRef: "shelf-" + position, priceObservations: [],
+          rankObservations: [{
+            platform: "Blinkit", city: "Bengaluru", pinCode: "560051", keyword: "nut bar",
+            brandName: "NutriPulse", isOwnBrand: true, productTitle: "Almond nut bar", skuCode,
+            slotPosition: position, organicRank: position, mrpInr: 100, sellingPriceInr: 90,
+            observedAt: new Date().toISOString(),
+          }],
+        }).expect(200);
+      await req("post", base + "/keywords", founderAuth, {
+        keyword:"nut bar", targetCities:["Bengaluru"], niche:"snacks",
+      }).expect(201);
+      await feed(9);
+      const read = async () => (await req("get", query, agencyAuth).expect(200)).body;
+      const first = await read();
+      expect(first.rankCells).toHaveLength(1);
+      const {scope, proof} = first.rankCells[0];
+      expect(first.rankCells[0].inStock).toBeNull();
+      const create = {action:"create", scope, proof, owner:"Ops", task:"Review pack title", due:"2030-01-15"};
+      await command(create, agencyAuth).expect(403);
+      await command({...create,due:"2030-02-30"}).expect(400);
+      await command(create,otherOrgAuth).expect(409);
+      const replies = await Promise.all([command(create,opsAuth),command(create,caAuth)]);
+      expect(replies.map(r=>r.status).sort()).toEqual([201,409]);
+      const {id,revision}=(await read()).actions[0];
+      await command({action:"dismiss",id,revision},otherOrgAuth).expect(404);
+      await command({action:"measure",id,revision,proof}).expect(409);
+      await command({action:"apply",id,revision,proof},opsAuth).expect(201);
+      await command({action:"dismiss",id,revision}).expect(409);
+      const measure = {action:"measure",id,revision:2,proof};
+      await command(measure).expect(409);
+      await feed(7,"OTHER");
+      await command({...measure,proof:(await read()).rankCells[0].proof}).expect(409);
+      await feed(3);
+      await command(measure).expect(409);
+      const next = (await read()).rankCells[0];
+      await command({...measure,proof:next.proof},caAuth).expect(201);
+      expect((await read()).actions[0]).toMatchObject({status:"MEASURED",applied:{organicRank:9},measured:{gain:6,organicRank:3}});
+      await command({action:"dismiss",id,revision:3}).expect(409);
+      expect((await req("get",route+"?pin=560052")).body.actions).toEqual([]);
+      const csv = await req("get",base+"/export?type=search-rank&pin=560051&category=snacks").expect(200);
+      expect(csv.text).toContain("560051");
+      expect(csv.text.trim().split("\n")).toHaveLength(2);
+      await req("post", "/api/workspace/sandbox", founderAuth, { action: "load" }).expect(200);
+      expect((await read()).actions).toEqual([]);
+      await req("post", "/api/workspace/sandbox", founderAuth, { action: "clear" }).expect(200);
+      const again=await command({...create,proof:next.proof}).expect(201);
+      await command({action:"dismiss",id:again.body.id,revision:1}).expect(201);
+      expect((await read()).actions[0].status).toBe("DISMISSED");
     });
   });
 });

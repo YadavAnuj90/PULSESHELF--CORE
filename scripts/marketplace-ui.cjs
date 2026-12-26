@@ -20,6 +20,7 @@ Object.assign(process.env, {
   ACTION_SCHEDULER: "off",
   PINCODE_TELEMETRY_API_URL: "",
   MARKETPLACE_FEEDS_JSON: "{}",
+  MARKETPLACE_GROWTH_FEEDS_JSON: "{}",
   ORDER_SHEETS_JSON: "{}",
   RESEND_API_KEY: "",
   LOCAL_STORAGE_DIR: root,
@@ -100,6 +101,43 @@ const { NestFactory } = req("@nestjs/core");
           createdAt: at,
           updatedAt: at,
         });
+        if(process.argv.includes("--collection")){
+          process.env.MARKETPLACE_GROWTH_FEEDS_JSON=JSON.stringify({
+            [activeOrganization.id]:{Blinkit:{shelf:{url:"https://partner.invalid/shelf",token:"test-token"}}}
+          });
+          const original=global.fetch;
+          global.fetch=(url,...args)=>String(url).startsWith("https://partner.invalid/shelf?")
+            ?Promise.resolve(Response.json({platform:"Blinkit",priceObservations:[{
+              platform:"Blinkit",city:"Delhi",pinCode:"110001",skuCode:"OATS",brandName:"Test Account",
+              productTitle:"Classic Oats",packSizeValue:200,packSizeUnit:"g",mrpInr:50,sellingPriceInr:45,observedAt:at
+            }]})):original(url,...args);
+          const press=name=>page.getByRole("button",{name,exact:true}).click();
+          await page.goto(base+"/growth/collection");
+          await page.getByText("Coverage settings",{exact:true}).click();
+          await page.locator('textarea[name="csv"]').fill("kind,subject,city,pin,store\nprice,OATS,Delhi,110001,\nstock,OATS,,110002,");
+          await press("Save coverage");
+          await page.getByText("2 gaps",{exact:true}).waitFor();
+          await page.locator('input[name="enabled"]').check();
+          await press("Save schedule");
+          await page.getByText("Rank & pricing · Schedule changed").waitFor();
+          await press("Sync now");
+          await page.getByText("1 / 1 fresh",{exact:true}).waitFor();
+          const file=page.waitForEvent("download");
+          await press("Export all gaps");
+          const csv=fs.readFileSync(await (await file).path(),"utf8");
+          assert(csv.includes("110002")&&!csv.includes("110001"));
+          await page.setViewportSize({width:390,height:844});
+          await page.reload();
+          await page.getByText("1 / 1 fresh",{exact:true}).waitFor();
+          assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+          await page.getByRole("button",{name:/Flipkart Minutes/}).click();
+          assert.equal(await page.getByText("Advertising",{exact:true}).count(),0);
+          await page.goto(base+"/dashboard");
+          await page.getByText(/1 \/ 2 targets fresh/).waitFor();
+          assert.deepEqual(errors,[]);
+          console.log("Collection settings, manual pull, schedule, gap export, mobile layout, dashboard passed.");
+          return;
+        }
         if(process.argv.includes("--growth")){
           await require("./growth-ui.cjs")({page,base,post,founder,password,errors});
           return;
@@ -419,10 +457,48 @@ const { NestFactory } = req("@nestjs/core");
             .click();
           await press("Compare");
           await page.getByText("Platform comparison").waitFor();
+          await page.getByText("City availability",{exact:true}).waitFor();
           await page.getByText("Geographic opportunity").waitFor();
           await page.getByText(/480 daily exposure/).waitFor();
           await page.getByLabel("Comparison period").selectOption("30");
           await page.getByText(/1 priced outage · 30d/).waitFor();
+          await press("Forecast");
+          await page.getByText("Stockout forecast",{exact:true}).waitFor();
+          await page.getByText("Sales history & promotions").click();
+          const daily=["platform,store,sku,date,units,season_pct,promotion_pct"];
+          for(let i=1;i<=21;i++)daily.push("Blinkit,DL1,OATS,"+new Date(Date.now()+19800000-i*86400000).toISOString().slice(0,10)+",14,0,0");
+          await page.getByLabel("Demand CSV",{exact:true}).fill(daily.join("\n"));
+          await page.getByLabel("Demand source").fill("QA store export");
+          await press("Import demand");
+          await page.getByText(/21 demand rows saved/).waitFor();
+          await page.getByText(/Weekday pattern · High confidence/).first().waitFor();
+          await page.getByText("Demand & calculation ⌄").first().click();
+          await page.getByText(/Net need 98 units/).first().waitFor();
+          await page.setViewportSize({width:390,height:844});
+          assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Forecast overflow");
+          await press("Manage tasks →");
+          await press("Check all tasks");
+          await page.getByText("OATS · 98 units",{exact:true}).first().waitFor();
+          await page.getByPlaceholder("Owner name or action note").first().fill("QA Delhi");
+          await press("Update task");
+          await page.getByText(/QA Delhi · Due/).first().waitFor();
+          const update=async(action,note)=>{
+            await page.getByLabel("Task action").first().selectOption(action);
+            await page.getByPlaceholder("Owner name or action note").first().fill(note);
+            await press("Update task");
+          };
+          await update("REPLENISHMENT_ORDERED","PO 47 confirmed");
+          await page.getByText(/immediate oos · replenishment ordered/).first().waitFor();
+          const feed=async(...rows)=>{
+            const response=await post("connectors/marketplace",{kind:"csv",platform:"Blinkit",csv:[header,...rows].join("\n")},founder);
+            assert.equal(response.updates,rows.length,JSON.stringify(response));
+          };
+          const reading=(pin,store,units,when)=>["LIST1","","1kg","Classic","Oats",pin,store,units?"IN_STOCK":"OOS",units,20,40,50,when,"","","",""].join(",");
+          await feed(reading("122001","DL1",160,new Date().toISOString()));
+          await press("Check all tasks");
+          await page.getByText(/Verified .* · Closed/).first().waitFor();
+          assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Tasks overflow");
+          await page.setViewportSize({width:1440,height:960});
           await press("Map");
           await page.setViewportSize({ width: 390, height: 840 });
           await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth + 1);
@@ -434,8 +510,21 @@ const { NestFactory } = req("@nestjs/core");
           );
           await press("Directory");
           assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+          // Two PINs sharing an inventory pool were both out for three hours.
+          const pins=["110001","110002"];
+          const created=await post("operations/pins",{kind:"bulk",csv:["pin,city,platform,sku,store,daily_units,safety_days",...pins.map(pin=>pin+",Delhi,Blinkit,OATS,NCR47,12,4")].join("\n")},founder);
+          assert.match(created.message,/2 monitors added/);
+          const fixed=Date.now();
+          for(const [units,ago] of [[0,4],[100,1]])
+            await feed(...pins.map(pin=>reading(pin,"NCR47",units,new Date(fixed-ago*3600000).toISOString())));
+          await page.reload();
+          await page.getByLabel("Find PIN or SKU").fill("NCR47");
+          await press("Compare");
+          await page.getByText("₹60 est. lost sales",{exact:true}).first().waitFor();
+          await page.getByRole("button",{name:"Delhi Blinkit 100.0%"}).click();
+          await page.getByText("Priority PINs").first().waitFor();
           console.log(
-            "PIN directory, heatmap, territory, bulk onboarding, filters, financial exposure, comparison and mobile passed.",
+            "PIN heatmap, shared outage costs, demand upload, forecast, mobile assignment, order and verified restock passed.",
           );
         }
         if (process.argv.includes("--stores")) {
