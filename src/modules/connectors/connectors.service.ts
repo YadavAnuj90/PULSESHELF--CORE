@@ -15,8 +15,10 @@ import {
 import { providerJson } from "./providers";
 import { consent, exchange, Credentials, catalogProviders, domains, endpoint } from "./providers";
 
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { ENV } from "../../config/env.config";
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import {
   decryptSecret,
   encryptSecret,
@@ -54,6 +56,7 @@ export class ConnectorsService {
     private readonly audit: AuditService,
     private readonly reconciliation: ReconciliationService,
     private readonly ingestion: IngestionService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   /**
@@ -370,6 +373,11 @@ export class ConnectorsService {
     return { ok: verification.state === "MATCHED", verification };
   }
   async pushVouchers(user: User, id: string, dto: PushVouchersDto) {
+    if (dto.livePush && (await this.controls.isPaused("pauseConnectorSyncs"))) {
+      throw new ServiceUnavailableException(
+        "Connector syncs are temporarily paused by platform administration.",
+      );
+    }
     const orgId = user.activeOrganizationId;
     const conn = await this.db.findOne("erpConnections", {
       id,
@@ -480,8 +488,7 @@ export class ConnectorsService {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3500);
         try {
-          const resp = await fetch(endpoint(conn).href, {
-            redirect: "error",
+          const resp = await safeFetch(endpoint(conn).href, {
             method: "POST",
             headers: {
               "Content-Type": "application/xml",
@@ -679,6 +686,11 @@ export class ConnectorsService {
   }
 
   async syncOmsCatalog(user: User, id: string, dto: SyncOmsCatalogDto) {
+    if (await this.controls.isPaused("pauseConnectorSyncs")) {
+      throw new ServiceUnavailableException(
+        "Connector syncs are temporarily paused by platform administration.",
+      );
+    }
     const orgId = user.activeOrganizationId;
     const [conn, org] = await Promise.all([
       this.db.findOne("erpConnections", { id, organizationId: orgId }),
@@ -833,6 +845,11 @@ export class ConnectorsService {
     );
   }
   async syncInbox(user: User, connectionId: string, dto: SyncInboxDto) {
+    if (await this.controls.isPaused("pauseConnectorSyncs")) {
+      throw new ServiceUnavailableException(
+        "Connector syncs are temporarily paused by platform administration.",
+      );
+    }
     const orgId = user.activeOrganizationId;
     const conn = await this.db.findOne("erpConnections", {
       id: connectionId,
@@ -1105,8 +1122,7 @@ export class ConnectorsService {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 3500);
       try {
-        const resp = await fetch(endpoint(conn).href, {
-          redirect: "error",
+        const resp = await safeFetch(endpoint(conn).href, {
           method: "HEAD",
           headers: { Authorization: "Bearer " + secretObj.secretToken },
           signal: controller.signal,

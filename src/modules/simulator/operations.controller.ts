@@ -20,6 +20,7 @@ import { RolesGuard } from "../../common/guards/roles.guard";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { ApiAuthSecurity } from "../../common/swagger/zod-openapi.util";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { DatabaseService } from "../../database/database.service";
 import type { User } from "../../database/database.types";
 import { paisa, safe } from "../../common/finance";
@@ -61,6 +62,7 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
     private supply: SupplyController,
     private simulator: SimulatorService,
     private mail: EmailService,
+    private controls: PlatformControlsService,
   ) {}
   private async context(u: User) {
     const organizationId = u.activeOrganizationId,
@@ -681,6 +683,7 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
+      if (await this.controls.isPaused("pauseConnectorSyncs")) return;
       const now = new Date().toISOString();
       for (const org of await this.db.findMany("organizations", { pinNext: { $lte: now } })) {
         const schedule = org.pinSchedule;
@@ -736,17 +739,22 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
         }
         if (changes.length) {
           delivery = "In app";
-          if (schedule.email)
-            try {
-              const sent = await this.mail.sendTransactional({
-                to: u.email,
-                subject: "PulseShelf inventory changes",
-                text: changes.join("\n"),
-              });
-              delivery = sent.delivered ? "Email delivered" : "Email failed";
-            } catch {
-              delivery = "Email failed";
+          if (schedule.email) {
+            if (await this.controls.isPaused("pauseOutboundAlerts")) {
+              delivery = "Paused (outbound alerts)";
+            } else {
+              try {
+                const sent = await this.mail.sendTransactional({
+                  to: u.email,
+                  subject: "PulseShelf inventory changes",
+                  text: changes.join("\n"),
+                });
+                delivery = sent.delivered ? "Email delivered" : "Email failed";
+              } catch {
+                delivery = "Email failed";
+              }
             }
+          }
         }
         await this.db.runTransaction(async () => {
           await this.db.lockFinance(org.id);

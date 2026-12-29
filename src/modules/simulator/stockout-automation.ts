@@ -3,6 +3,11 @@ import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { paisa, safe } from "../../common/finance";
 import { storeReport, storeKey } from "./store-intelligence";
+import {
+  assertSafePublicUrl,
+  safeFetch,
+  validateOutboundUrlSyntax,
+} from "../../common/utils/ssrf-guard.util";
 import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
 import { decryptSecret, encryptSecret, sha256Hex } from "../../common/utils/crypto.util";
 import { ENV } from "../../config/env.config";
@@ -574,24 +579,11 @@ function isPrivateIpOrHost(hostname: string): boolean {
 }
 
 export function validateWebhookUrl(raw: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("Enter a valid HTTPS webhook URL.");
-  }
-  if (parsed.protocol !== "https:") {
-    throw new Error("Webhook URLs must use HTTPS.");
-  }
-  if (
-    parsed.username ||
-    parsed.password ||
-    parsed.hostname.includes(":") ||
-    isPrivateIpOrHost(parsed.hostname.replace(/\.$/, ""))
-  ) {
-    throw new Error("Private, loopback, and link-local webhook URLs are blocked.");
-  }
-  return parsed.toString();
+  return validateOutboundUrlSyntax(raw).toString();
+}
+
+export async function validateWebhookUrlAsync(raw: string): Promise<string> {
+  return (await assertSafePublicUrl(raw)).toString();
 }
 
 export function validateEvidenceRef(refOrUrl: string): string {
@@ -1528,10 +1520,8 @@ export async function dispatchChannelAlert(params: {
     } else if (channel.type === "SMS") {
       const smsUrl = process.env.SMS_API_URL;
       if (smsUrl && targetRaw) {
-        validateWebhookUrl(smsUrl);
-        const resp = await fetch(smsUrl, {
+        const resp = await safeFetch(smsUrl, {
           method: "POST",
-          redirect: "error",
           signal: AbortSignal.timeout(8000),
           headers: {
             "Content-Type": "application/json",
@@ -1556,10 +1546,8 @@ export async function dispatchChannelAlert(params: {
         status = "NOT_CONFIGURED";
       }
     } else if (channel.type === "SLACK") {
-      const url = validateWebhookUrl(targetRaw);
-      const resp = await fetch(url, {
+      const resp = await safeFetch(targetRaw, {
         method: "POST",
-        redirect: "error",
         signal: AbortSignal.timeout(8000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1578,10 +1566,8 @@ export async function dispatchChannelAlert(params: {
         errorMessage = `Slack webhook HTTP ${resp.status}`;
       }
     } else if (channel.type === "TEAMS") {
-      const url = validateWebhookUrl(targetRaw);
-      const resp = await fetch(url, {
+      const resp = await safeFetch(targetRaw, {
         method: "POST",
-        redirect: "error",
         signal: AbortSignal.timeout(8000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1602,7 +1588,7 @@ export async function dispatchChannelAlert(params: {
         errorMessage = `Teams webhook HTTP ${resp.status}`;
       }
     } else if (channel.type === "WEBHOOK") {
-      const url = validateWebhookUrl(targetRaw);
+      validateOutboundUrlSyntax(targetRaw);
       const payloadJson = JSON.stringify({
         event: "stockout.alert",
         organizationId: params.orgId,
@@ -1617,9 +1603,8 @@ export async function dispatchChannelAlert(params: {
       const sig = signingSecret
         ? createHmac("sha256", signingSecret).update(payloadJson).digest("hex")
         : "";
-      const resp = await fetch(url, {
+      const resp = await safeFetch(targetRaw, {
         method: "POST",
-        redirect: "error",
         signal: AbortSignal.timeout(8000),
         headers: {
           "Content-Type": "application/json",
@@ -1638,10 +1623,8 @@ export async function dispatchChannelAlert(params: {
     } else if (channel.type === "WEB_PUSH") {
       const relayUrl = process.env.WEB_PUSH_RELAY_URL;
       if (relayUrl && params.pushSubscriptions.length > 0) {
-        validateWebhookUrl(relayUrl);
-        const resp = await fetch(relayUrl, {
+        const resp = await safeFetch(relayUrl, {
           method: "POST",
-          redirect: "error",
           signal: AbortSignal.timeout(8000),
           headers: {
             "Content-Type": "application/json",

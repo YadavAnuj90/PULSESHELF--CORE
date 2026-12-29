@@ -16,6 +16,7 @@ import {
 } from "../../common/finance";
 import { mergeMatches } from "./match-history";
 import { ServiceUnavailableException } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import {
   BadRequestException,
   ForbiddenException,
@@ -160,6 +161,7 @@ export class ReconciliationService {
     private readonly evidence: EvidenceService,
     private readonly email: EmailService,
     private readonly audit: AuditService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   async list(user: User, filters: ClaimFilter) {
@@ -1043,6 +1045,11 @@ export class ReconciliationService {
   }
 
   async escalateDispute(user: User, id: string, dto: EscalateDisputeDto) {
+    if (await this.controls.isPaused("pauseOutboundAlerts")) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     const { rec, org, batch, rateCard } = await this.loadEvidenceContext(user, id);
     if(rec.workflow||process.env.NODE_ENV!=="test")throw new BadRequestException("Submit through Claims after independent approval.");
     if (rec.inactive) throw new BadRequestException("Superseded case");
@@ -1111,6 +1118,11 @@ export class ReconciliationService {
   }
 
   async dispatchClaim(user: User, id: string, dto: DispatchClaimDto) {
+    if (await this.controls.isPaused("pauseOutboundAlerts")) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     const { rec, org, batch, rateCard } = await this.loadEvidenceContext(user, id);
     if(rec.workflow||process.env.NODE_ENV!=="test")throw new BadRequestException("Submit through Claims after independent approval.");
     if (rec.inactive) throw new BadRequestException("Superseded case");
@@ -1277,6 +1289,11 @@ export class ReconciliationService {
   }
 
   async runSlaNudges(user: User, dto: RunNudgesDto) {
+    if (await this.controls.isPaused("pauseOutboundAlerts")) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     if(process.env.NODE_ENV!=="test")throw new BadRequestException("Use scheduled follow-ups in the Claims desk");
     const orgId = user.activeOrganizationId;
     const [org, recs] = await Promise.all([

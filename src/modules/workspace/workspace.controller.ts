@@ -106,8 +106,8 @@ export class WorkspaceController {
   }
 
   @Get("export")
-  @Roles("founder", "ca")
-  @ApiOperation({ summary: "DPDP full tenant JSON data export (Founder / CA only)" })
+  @Roles("founder")
+  @ApiOperation({ summary: "DPDP full tenant JSON data export (Founder only)" })
   @ApiProduces("application/json")
   @ApiOkResponse({ description: "Complete organization JSON archive." })
   async exportData(@CurrentUser() user: User, @Res() res: Response) {

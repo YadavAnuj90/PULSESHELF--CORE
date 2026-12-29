@@ -18,7 +18,9 @@ export class RolesGuard implements CanActivate {
       ROLES_KEY,
       [context.getHandler(), context.getClass()]
     );
-    if (!requiredRoles || requiredRoles.length === 0) return true;
+    if (!requiredRoles || requiredRoles.length === 0) {
+      throw new ForbiddenException("No role policy declared for this route.");
+    }
 
     const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
     const role = req.effectiveRole;

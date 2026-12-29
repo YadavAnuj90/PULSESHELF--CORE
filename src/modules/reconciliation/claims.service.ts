@@ -19,6 +19,8 @@ import type {
   User,
   AllocationLedgerEntry,
 } from "../../database/database.types";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
 import { balance, hours, openingEntries, paisa, posting, saveCase } from "../../common/finance";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
@@ -52,6 +54,8 @@ const events = ClaimEventSchema;
 const time = (c: Case) =>
   c.slaExpiresAt || new Date(Date.parse(c.createdAt) + c.deadlineHours * 3600000).toISOString();
 const available = (c: Case) => !c.inactive && balance(c).outstandingPaisa > 0;
+const MAX_CLAIM_DELIVERIES_PER_TICK = 10;
+
 @Injectable()
 export class ClaimsService {
   private timer?: NodeJS.Timeout;
@@ -59,6 +63,7 @@ export class ClaimsService {
   constructor(
     private db: DatabaseService,
     private storage: StorageService,
+    private controls: PlatformControlsService,
   ) {}
   onModuleInit() {
     if (process.env.NODE_ENV !== "test" && process.env.CLAIM_SCHEDULER !== "off") {
@@ -567,6 +572,11 @@ export class ClaimsService {
     return patch;
   }
   async deliver(organizationId: string, id: string) {
+    if (await this.controls.isPaused("pauseOutboundAlerts")) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     const c = await this.get(organizationId, id),
       w = c.workflow;
     const job = w?.sends.at(-1),
@@ -634,7 +644,7 @@ export class ClaimsService {
           };
       uncertain = true;
       retry = true;
-      const response = await fetch(email ? "https://api.resend.com/emails" : p.destination, {
+      const fetchOpts: RequestInit = {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.timeout(20000),
@@ -644,7 +654,10 @@ export class ClaimsService {
           "Idempotency-Key": job.id,
         },
         body: JSON.stringify(body),
-      });
+      };
+      const response = email
+        ? await fetch("https://api.resend.com/emails", fetchOpts)
+        : await safeFetch(p.destination, fetchOpts);
       if (!response.ok) {
         retry = response.status >= 500 || response.status === 429 || response.status === 408;
         uncertain = retry || response.status === 409;
@@ -708,12 +721,16 @@ export class ClaimsService {
         workflow: { $exists: true },
         inactive: { $ne: true },
       });
+      const alertsPaused = await this.controls.isPaused("pauseOutboundAlerts");
+      let deliveredInTick = 0;
       for (const c of rows) {
         const w = c.workflow!,
           job = w.sends.at(-1);
         try {
           if (w.stage === "Sending" && job && job.next <= iso()) {
+            if (alertsPaused || deliveredInTick >= MAX_CLAIM_DELIVERIES_PER_TICK) continue;
             await this.deliver(c.organizationId, c.id);
+            deliveredInTick += 1;
             continue;
           }
           if (

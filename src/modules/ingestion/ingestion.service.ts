@@ -11,6 +11,7 @@ import {
 } from "@nestjs/common";
 import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
 import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
+import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import {
   assertRowCountWithinBounds,
   TerminalIngestionError,
@@ -805,14 +806,25 @@ export class IngestionService {
     const batch = await this.db.findOne("importBatches", { batchId });
     if (!batch) throw new NotFoundException("Import batch not found.");
 
-    const hasUserAccess =
-      Boolean(opts.user) && opts.user!.activeOrganizationId === batch.organizationId;
     const hasSignedToken = this.storage.verifyLocalDownloadToken(
       batch.batchId,
       batch.organizationId,
       opts.exp,
       opts.sig,
     );
+
+    let hasUserAccess = false;
+    if (opts.user && opts.user.activeOrganizationId === batch.organizationId) {
+      const org = await this.db.findOne("organizations", { id: batch.organizationId });
+      if (org && !org.suspended && org.memberIds.includes(opts.user.id)) {
+        try {
+          const effectiveRole = resolveEffectiveRole(opts.user, org);
+          hasUserAccess = ["founder", "ca", "ops"].includes(effectiveRole);
+        } catch {
+          hasUserAccess = false;
+        }
+      }
+    }
 
     if (!hasUserAccess && !hasSignedToken) {
       throw new ForbiddenException("Invalid or expired download authorization.");

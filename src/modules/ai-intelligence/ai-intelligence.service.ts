@@ -4,7 +4,9 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { scheduledInvoices, today } from "../tax/finance";
 import { detectPlatform, isOverdueQuestion } from "./copilot.engine";
 import { balance, safe, saveCase } from "../../common/finance";
@@ -61,6 +63,7 @@ export class AiIntelligenceService {
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
     private readonly claims: ClaimsService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   private loadTenantSnapshot(
@@ -666,6 +669,10 @@ export class AiIntelligenceService {
         )
           throw new ConflictException("Claim changed. Request a fresh recommendation.");
         if (existing.actionType === "DISPATCH_CLAIM") {
+          if (await this.controls.isPaused("pauseOutboundAlerts"))
+            throw new ServiceUnavailableException(
+              "Outbound alerts are temporarily paused by platform administration.",
+            );
           if (process.env.CLAIM_SCHEDULER === "off")
             throw new ConflictException("Enable Claims delivery before queueing.");
           await this.claims.change(

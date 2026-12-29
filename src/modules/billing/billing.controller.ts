@@ -51,6 +51,7 @@ export class BillingController {
   }
 
   @Post("renewal")
+  @Roles("founder")
   @ApiOperation({
     summary: "Authorize, schedule a change, or cancel a Razorpay AutoPay recurring mandate",
   })
@@ -74,6 +75,7 @@ export class BillingController {
   }
 
   @Post("manage")
+  @Roles("founder")
   @ApiOperation({
     summary: "Manage GST billing profile, scheduled plan/cycle change, cancellation, or resume",
   })
@@ -82,6 +84,7 @@ export class BillingController {
     return this.billingService.manage(user, raw);
   }
   @Post("checkout")
+  @Roles("founder")
   @ApiOperation({ summary: "Create Razorpay checkout order for Growth, Scale, or Partner plan" })
   @ApiZodBody(SubscribePlanSchema)
   @ApiOkResponse({ description: "Checkout order ID, INR amount, and pending invoice." })
@@ -94,6 +97,7 @@ export class BillingController {
   }
 
   @Post("verify-payment")
+  @Roles("founder")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Verify Razorpay HMAC payment signature and activate plan" })
   @ApiZodBody(VerifyRazorpayPaymentSchema)
@@ -108,6 +112,7 @@ export class BillingController {
   }
 
   @Post("subscribe")
+  @Roles("founder")
   @ApiOperation({ summary: "Activate or update subscription plan tier and billing cycle" })
   @ApiZodBody(SubscribePlanSchema)
   @ApiOkResponse({ description: "Subscription updated." })
@@ -158,6 +163,7 @@ export class BillingController {
   }
 
   @Post("invoices/:id/test-complete")
+  @Roles("founder")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: "Auto-complete a pending subscription payment in non-production dev/test mode",
@@ -171,6 +177,7 @@ export class BillingController {
   }
 
   @Post("invoices/:id/sync")
+  @Roles("founder")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Check Razorpay directly for a captured payment on a pending invoice" })
   @ApiParam({ name: "id", description: "Subscription invoice ID" })
@@ -180,6 +187,7 @@ export class BillingController {
   }
 
   @Post("invoices/:id/email")
+  @Roles("founder")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Email Rule 46 GST Tax Invoice PDF to billing or specified email" })
   @ApiParam({ name: "id", description: "Subscription invoice ID" })

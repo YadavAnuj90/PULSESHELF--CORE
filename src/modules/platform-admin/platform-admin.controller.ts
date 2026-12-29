@@ -40,6 +40,8 @@ import {
   InvitePlatformStaffSchema,
   type PlatformReasonOnlyDto,
   PlatformReasonOnlySchema,
+  type UpdatePlatformControlsDto,
+  UpdatePlatformControlsSchema,
   type UpdatePlatformOrgDto,
   UpdatePlatformOrgSchema,
   type VerifyAuditChainDto,
@@ -133,6 +135,71 @@ export class PlatformAdminController {
       session,
       reauthHeader,
       id,
+      dto,
+      this.extractMeta(req),
+    );
+  }
+
+  @Post("organizations/:id/revoke-sessions")
+  @HttpCode(HttpStatus.OK)
+  @PlatformRoles("super_admin", "support")
+  @ApiAuthSecurity()
+  @ApiOperation({
+    summary:
+      "Revoke active sessions for all members of an organization (logs multi-org members out of all companies; reauth + reason required)",
+  })
+  @ApiParam({ name: "id", description: "Organization ID" })
+  @ApiZodBody(PlatformReasonOnlySchema)
+  @ApiOkResponse({ description: "All organization members' tokenVersion incremented and audited." })
+  @ApiValidationError()
+  revokeOrganizationSessions(
+    @CurrentPlatformUser() actor: PlatformUser,
+    @CurrentPlatformSession() session: PlatformSession,
+    @Headers("x-platform-reauth") reauthHeader: string | undefined,
+    @Param("id") id: string,
+    @Body(new ZodValidationPipe(PlatformReasonOnlySchema)) dto: PlatformReasonOnlyDto,
+    @Req() req: Request,
+  ) {
+    return this.platformAdmin.revokeOrganizationSessions(
+      actor,
+      session,
+      reauthHeader,
+      id,
+      dto,
+      this.extractMeta(req),
+    );
+  }
+
+  @Get("controls")
+  @PlatformRoles("super_admin", "support", "billing", "engineer_readonly")
+  @ApiAuthSecurity()
+  @ApiOperation({ summary: "Read emergency platform pause switches" })
+  @ApiOkResponse({ description: "Global emergency switch state." })
+  getControls() {
+    return this.platformAdmin.getPlatformControls();
+  }
+
+  @Patch("controls")
+  @PlatformRoles("super_admin")
+  @ApiAuthSecurity()
+  @ApiOperation({
+    summary:
+      "Toggle emergency platform pause switches (super_admin only; reauth + reason required)",
+  })
+  @ApiZodBody(UpdatePlatformControlsSchema)
+  @ApiOkResponse({ description: "Updated emergency switches and audited." })
+  @ApiValidationError()
+  updateControls(
+    @CurrentPlatformUser() actor: PlatformUser,
+    @CurrentPlatformSession() session: PlatformSession,
+    @Headers("x-platform-reauth") reauthHeader: string | undefined,
+    @Body(new ZodValidationPipe(UpdatePlatformControlsSchema)) dto: UpdatePlatformControlsDto,
+    @Req() req: Request,
+  ) {
+    return this.platformAdmin.updatePlatformControls(
+      actor,
+      session,
+      reauthHeader,
       dto,
       this.extractMeta(req),
     );

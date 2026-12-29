@@ -9,6 +9,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { ENV } from "../../config/env.config";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { randomToken, sha256Hex } from "../../common/utils/crypto.util";
 import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
 import { DatabaseService } from "../../database/database.service";
@@ -34,6 +35,7 @@ import type {
   ChangePlatformStaffRoleDto,
   InvitePlatformStaffDto,
   PlatformReasonOnlyDto,
+  UpdatePlatformControlsDto,
   UpdatePlatformOrgDto,
   VerifyAuditChainDto,
 } from "./dto/platform-admin.dto";
@@ -110,16 +112,23 @@ export class PlatformAdminService {
     private readonly storage: StorageService,
     private readonly platformAuth: PlatformAuthService,
     private readonly billingService: BillingService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   async getOverview(actor: PlatformUser) {
-    const [orgs, usersCount, claimsCount, batchesCount, jobs] = await Promise.all([
-      this.db.findMany("organizations", {}),
-      this.db.count("users", {}),
-      this.db.count("reconciliations", {}),
-      this.db.count("importBatches", {}),
-      this.db.findMany("jobs", {}),
-    ]);
+    const [orgs, usersCount, claimsCount, batches, jobs, invoices, controlsState] =
+      await Promise.all([
+        this.db.findMany("organizations", {}),
+        this.db.count("users", {}),
+        this.db.count("reconciliations", {}),
+        this.db.findMany("importBatches", {}),
+        this.db.findMany("jobs", {}),
+        this.db.findMany("subscriptionInvoices", {}, { sort: { issuedAt: -1 } }),
+        this.controls.getState(),
+      ]);
+
+    const batchesCount = batches.length;
+    const orgById = new Map(orgs.map((o) => [o.id, o]));
 
     const planDistribution: Record<Organization["plan"], number> = {
       pilot: 0,
@@ -132,17 +141,50 @@ export class PlatformAdminService {
     let suspended = 0;
     let live = 0;
     let sandbox = 0;
-    const {mrrInr}=billingMetrics(orgs,await this.db.findMany("subscriptionInvoices",{},{sort:{issuedAt:-1}}));
+    const { mrrInr } = billingMetrics(orgs, invoices);
     let expiredPaidUntilCount = 0;
     const nowMs = Date.now();
+    const sevenDaysMs = 7 * day;
+
+    const expiringSoon: Array<{
+      orgId: string;
+      orgName: string;
+      slug: string;
+      plan: Organization["plan"];
+      kind: "trial" | "paidUntil";
+      expiresAt: string;
+      daysLeft: number;
+    }> = [];
+    const recentlyExpired: Array<{
+      orgId: string;
+      orgName: string;
+      slug: string;
+      plan: Organization["plan"];
+      kind: "trial" | "paidUntil";
+      expiredAt: string;
+      daysAgo: number;
+    }> = [];
+    const suspendedCompanies: Array<{
+      orgId: string;
+      orgName: string;
+      slug: string;
+      plan: Organization["plan"];
+      paidUntil: string | null;
+    }> = [];
 
     for (const org of orgs) {
       planDistribution[org.plan] = (planDistribution[org.plan] ?? 0) + 1;
       if (org.suspended) {
         suspended += 1;
+        suspendedCompanies.push({
+          orgId: org.id,
+          orgName: org.name,
+          slug: org.slug,
+          plan: org.plan,
+          paidUntil: org.paidUntil ?? null,
+        });
       } else {
         active += 1;
-
       }
       if ((org.workspaceMode ?? "LIVE") === "SANDBOX") {
         sandbox += 1;
@@ -151,6 +193,73 @@ export class PlatformAdminService {
       }
       if (org.paidUntil && Date.parse(org.paidUntil) < nowMs) {
         expiredPaidUntilCount += 1;
+      }
+
+      // Root non-suspended companies checked for expiring/recently expired trial or paidUntil (7-day windows)
+      if (!org.billingParent && !org.suspended) {
+        const isPaid = Boolean(org.paidUntil && org.plan !== "pilot");
+        const kind: "trial" | "paidUntil" = isPaid ? "paidUntil" : "trial";
+        const endIso = isPaid ? org.paidUntil! : trialEnd(org);
+        const endMs = Date.parse(endIso);
+        if (Number.isFinite(endMs)) {
+          const deltaMs = endMs - nowMs;
+          if (deltaMs > 0 && deltaMs <= sevenDaysMs) {
+            expiringSoon.push({
+              orgId: org.id,
+              orgName: org.name,
+              slug: org.slug,
+              plan: org.plan,
+              kind,
+              expiresAt: endIso,
+              daysLeft: Math.max(1, Math.ceil(deltaMs / day)),
+            });
+          } else if (deltaMs <= 0 && deltaMs >= -sevenDaysMs) {
+            recentlyExpired.push({
+              orgId: org.id,
+              orgName: org.name,
+              slug: org.slug,
+              plan: org.plan,
+              kind,
+              expiredAt: endIso,
+              daysAgo: Math.max(0, Math.floor(Math.abs(deltaMs) / day)),
+            });
+          }
+        }
+      }
+    }
+
+    expiringSoon.sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+    recentlyExpired.sort((a, b) => Date.parse(b.expiredAt) - Date.parse(a.expiredAt));
+
+    // Failed imports and jobs aggregated by org (counts & timestamps only, zero payloads)
+    const failuresByOrg = new Map<
+      string,
+      {
+        orgId: string;
+        orgName: string;
+        failedImportsCount: number;
+        failedJobsCount: number;
+        latestFailedAt: string;
+      }
+    >();
+    const bumpFailure = (orgId: string, field: "failedImportsCount" | "failedJobsCount", atIso: string) => {
+      if (!orgId) return;
+      const org = orgById.get(orgId);
+      const cur = failuresByOrg.get(orgId) ?? {
+        orgId,
+        orgName: org?.name ?? orgId,
+        failedImportsCount: 0,
+        failedJobsCount: 0,
+        latestFailedAt: atIso || "",
+      };
+      cur[field] += 1;
+      if (atIso && atIso > cur.latestFailedAt) cur.latestFailedAt = atIso;
+      failuresByOrg.set(orgId, cur);
+    };
+
+    for (const b of batches) {
+      if (b.status === "FAILED") {
+        bumpFailure(b.organizationId, "failedImportsCount", b.createdAt || "");
       }
     }
 
@@ -161,9 +270,9 @@ export class PlatformAdminService {
       dayCounts.set(d, 0);
     }
     for (const org of orgs) {
-      const day = String(org.createdAt || "").slice(0, 10);
-      if (dayCounts.has(day)) {
-        dayCounts.set(day, (dayCounts.get(day) ?? 0) + 1);
+      const dKey = String(org.createdAt || "").slice(0, 10);
+      if (dayCounts.has(dKey)) {
+        dayCounts.set(dKey, (dayCounts.get(dKey) ?? 0) + 1);
       }
     }
     const signupsByDay = Array.from(dayCounts.entries()).map(([date, count]) => ({
@@ -177,13 +286,32 @@ export class PlatformAdminService {
     for (const j of jobs) {
       if (j.status === "QUEUED") queuedJobs += 1;
       else if (j.status === "PROCESSING") processingJobs += 1;
-      else if (j.status === "FAILED") failedJobs += 1;
+      else if (j.status === "FAILED") {
+        failedJobs += 1;
+        bumpFailure(j.organizationId, "failedJobsCount", j.updatedAt || j.createdAt || "");
+      }
     }
 
+    const failedImportsAndJobs = Array.from(failuresByOrg.values()).sort((a, b) =>
+      b.latestFailedAt.localeCompare(a.latestFailedAt),
+    );
+
     const redactRevenue = actor.role === "engineer_readonly";
+    const allFailedInvoices = invoices.filter((i) => i.status === "FAILED");
+    const failedPayments = redactRevenue
+      ? []
+      : allFailedInvoices.slice(0, 25).map((inv) => ({
+          orgId: inv.organizationId,
+          orgName: orgById.get(inv.organizationId)?.name ?? inv.organizationId,
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          plan: inv.plan,
+          failedAt: inv.issuedAt,
+        }));
 
     return {
       ok: true,
+      controls: controlsState,
       tenants: {
         total: orgs.length,
         active,
@@ -200,6 +328,15 @@ export class PlatformAdminService {
         expiredPaidUntilCount,
         suspendedCount: suspended,
         pilotCount: planDistribution.pilot,
+      },
+      needsAttention: {
+        expiringSoon,
+        recentlyExpired,
+        failedPaymentsRedacted: redactRevenue,
+        failedPaymentsCount: redactRevenue ? null : allFailedInvoices.length,
+        failedPayments,
+        failedImportsAndJobs,
+        suspendedCompanies,
       },
       activityCounts: {
         totalClaimsCount: claimsCount,
@@ -1336,5 +1473,132 @@ export class PlatformAdminService {
       chainOrgId,
       ...result,
     };
+  }
+
+  async revokeOrganizationSessions(
+    actor: PlatformUser,
+    session: PlatformSession,
+    reauthHeader: string | undefined,
+    orgId: string,
+    dto: PlatformReasonOnlyDto,
+    meta: PlatformRequestMeta,
+  ) {
+    this.platformAuth.assertValidReauthHeader(reauthHeader, actor, session);
+
+    const org = await this.db.findOne("organizations", { id: orgId });
+    if (!org) {
+      throw new NotFoundException("Organization not found.");
+    }
+
+    const memberIds = Array.from(
+      new Set([org.ownerUserId, ...(org.memberIds ?? [])].filter(Boolean)),
+    );
+    const allOrgs = await this.db.findMany("organizations", {});
+
+    let revokedUserCount = 0;
+    let multiOrgMemberCount = 0;
+
+    await this.db.runTransaction(async () => {
+      for (const userId of memberIds) {
+        const user = await this.db.findOne("users", { id: userId });
+        if (!user) continue;
+        const belongsToOtherOrgs = allOrgs.some(
+          (o) => o.id !== org.id && (o.ownerUserId === user.id || o.memberIds?.includes(user.id)),
+        );
+        if (belongsToOtherOrgs) multiOrgMemberCount += 1;
+
+        await this.db.updateOne(
+          "users",
+          { id: user.id },
+          { tokenVersion: (user.tokenVersion ?? 1) + 1, revoked: [] },
+        );
+        revokedUserCount += 1;
+      }
+    });
+
+    const details = {
+      orgId: org.id,
+      orgName: org.name,
+      revokedUserCount,
+      multiOrgMemberCount,
+    };
+
+    await this.audit.recordPlatformEvent({
+      actor,
+      action: "PLATFORM_ORG_SESSIONS_REVOKED",
+      resourceType: "organization",
+      resourceId: org.id,
+      orgId: org.id,
+      reason: dto.reason,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details,
+    });
+
+    await this.audit.record({
+      organizationId: org.id,
+      actorType: "platform",
+      actor: { id: actor.id, email: actor.email, role: actor.role },
+      action: "PLATFORM_ORG_SESSIONS_REVOKED",
+      resourceType: "organization",
+      resourceId: org.id,
+      reason: dto.reason,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details,
+    });
+
+    return {
+      ok: true,
+      ...details,
+    };
+  }
+
+  async getPlatformControls() {
+    const controls = await this.controls.getState();
+    return { ok: true, controls };
+  }
+
+  async updatePlatformControls(
+    actor: PlatformUser,
+    session: PlatformSession,
+    reauthHeader: string | undefined,
+    dto: UpdatePlatformControlsDto,
+    meta: PlatformRequestMeta,
+  ) {
+    if (actor.role !== "super_admin") {
+      throw new ForbiddenException("Only super_admin can change emergency platform switches.");
+    }
+    this.platformAuth.assertValidReauthHeader(reauthHeader, actor, session);
+
+    const { before, after } = await this.controls.updateState(
+      {
+        ...(dto.pauseSignups !== undefined ? { pauseSignups: dto.pauseSignups } : {}),
+        ...(dto.pauseOutboundAlerts !== undefined
+          ? { pauseOutboundAlerts: dto.pauseOutboundAlerts }
+          : {}),
+        ...(dto.pauseConnectorSyncs !== undefined
+          ? { pauseConnectorSyncs: dto.pauseConnectorSyncs }
+          : {}),
+      },
+      {
+        updatedBy: actor.id,
+        updatedByEmail: actor.email,
+        reason: dto.reason,
+      },
+    );
+
+    await this.audit.recordPlatformEvent({
+      actor,
+      action: "PLATFORM_EMERGENCY_SWITCH_UPDATED",
+      resourceType: "platform_controls",
+      resourceId: "global",
+      reason: dto.reason,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+      details: { before, after },
+    });
+
+    return { ok: true, controls: after };
   }
 }

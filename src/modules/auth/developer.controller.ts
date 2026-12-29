@@ -16,6 +16,8 @@ import { ApiTags, ApiOperation, ApiOkResponse } from "@nestjs/swagger";
 import type { Response } from "express";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseService } from "../../database/database.service";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import {
   sha256Hex,
   randomToken,
@@ -288,7 +290,10 @@ export class DeveloperController {
 }
 @Injectable()
 export class PlatformWorker {
-  constructor(private db: DatabaseService) {}
+  constructor(
+    private db: DatabaseService,
+    private controls: PlatformControlsService,
+  ) {}
   private timer?: ReturnType<typeof setInterval>;
   private busy = false;
   onModuleInit() {
@@ -305,6 +310,7 @@ export class PlatformWorker {
     if (this.busy) return;
     this.busy = true;
     try {
+      if (await this.controls.isPaused("pauseOutboundAlerts")) return;
       const configured = destinations();
       if (!configured.length) return;
       const hooks = records(
@@ -338,10 +344,9 @@ export class PlatformWorker {
               .digest("hex");
           let ok = false;
           try {
-            const result = await fetch(h.destination, {
+            const result = await safeFetch(h.destination, {
               method: "POST",
               body,
-              redirect: "error",
               signal: AbortSignal.timeout(8000),
               headers: {
                 "content-type": "application/json",

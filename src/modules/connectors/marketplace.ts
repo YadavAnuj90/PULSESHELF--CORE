@@ -1,3 +1,4 @@
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import { BadRequestException, ServiceUnavailableException } from "@nestjs/common";
 import { z } from "zod";
 import Papa from "papaparse";
@@ -300,9 +301,8 @@ export async function fetchFeed(
         credentialState(g) !== "Expired",
         "Feed access expired. Rotate the grant and sync again.",
       );
-      const r = await fetch(url, {
+      const r = await safeFetch(url.href, {
         headers: { Authorization: "Bearer " + g.token, Accept: "application/json, text/csv" },
-        redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
       if (r.status === 429) {

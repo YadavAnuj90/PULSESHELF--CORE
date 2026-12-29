@@ -1,3 +1,4 @@
+import * as dns from "node:dns";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,24 @@ describe("PLAN 40 — Stockout Prevention & Alert Automation", () => {
 
   beforeAll(async () => {
     jest.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("ok", { status: 200 }));
+    const origLookup = dns.promises.lookup.bind(dns.promises);
+    const stubPublicHosts = new Set([
+      "hooks.oatsco.in",
+      "push.pulseshelf.in",
+      "hooks.slack.com",
+      "outlook.office.com",
+    ]);
+    jest.spyOn(dns.promises, "lookup").mockImplementation((async (
+      hostname: string,
+      opts?: dns.LookupAllOptions,
+    ) => {
+      if (stubPublicHosts.has(String(hostname).toLowerCase())) {
+        return opts && (opts as { all?: boolean }).all
+          ? [{ address: "93.184.216.34", family: 4 }]
+          : { address: "93.184.216.34", family: 4 };
+      }
+      return origLookup(hostname, opts as dns.LookupAllOptions);
+    }) as unknown as typeof dns.promises.lookup);
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = mod.createNestApplication();
     configureApp(app, { authRateLimitMax: 200, globalRateLimitMax: 2000 });

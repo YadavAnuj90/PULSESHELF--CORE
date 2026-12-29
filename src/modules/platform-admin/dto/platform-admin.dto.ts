@@ -59,8 +59,25 @@ export const VerifyAuditChainSchema = z
   })
   .strict();
 
+export const UpdatePlatformControlsSchema = z
+  .object({
+    pauseSignups: z.boolean().optional(),
+    pauseOutboundAlerts: z.boolean().optional(),
+    pauseConnectorSyncs: z.boolean().optional(),
+    reason: ReasonField,
+  })
+  .strict()
+  .refine(
+    (d) =>
+      d.pauseSignups !== undefined ||
+      d.pauseOutboundAlerts !== undefined ||
+      d.pauseConnectorSyncs !== undefined,
+    { message: "Provide at least one emergency switch to update." },
+  );
+
 export type UpdatePlatformOrgDto = z.infer<typeof UpdatePlatformOrgSchema>;
 export type PlatformReasonOnlyDto = z.infer<typeof PlatformReasonOnlySchema>;
 export type InvitePlatformStaffDto = z.infer<typeof InvitePlatformStaffSchema>;
 export type ChangePlatformStaffRoleDto = z.infer<typeof ChangePlatformStaffRoleSchema>;
 export type VerifyAuditChainDto = z.infer<typeof VerifyAuditChainSchema>;
+export type UpdatePlatformControlsDto = z.infer<typeof UpdatePlatformControlsSchema>;

@@ -6,10 +6,12 @@ import {
   Post,
   Query,
   ConflictException,
+  ServiceUnavailableException,
   UseGuards,
   Injectable,
   Logger,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { randomUUID } from "node:crypto";
 import { ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
@@ -91,6 +93,7 @@ export class CentreService {
     private db: DatabaseService,
     private claims: ClaimsService,
     private notifications: NotificationsService,
+    private controls: PlatformControlsService,
   ) {}
   private timer?: NodeJS.Timeout;
   private running = false;
@@ -487,6 +490,11 @@ export class CentreService {
             task.receipt = current.caseId;
           } else {
             check(task.recipient && task.message, "Missing notification");
+            if (await this.controls.isPaused("pauseOutboundAlerts")) {
+              throw new ServiceUnavailableException(
+                "Outbound alerts are temporarily paused by platform administration.",
+              );
+            }
             task.stage = "Sending";
           }
         }

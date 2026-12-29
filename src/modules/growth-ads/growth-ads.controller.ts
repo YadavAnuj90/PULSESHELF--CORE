@@ -277,7 +277,7 @@ export class GrowthAdsController {
   }
 
   @Put("managed-config")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({
     summary:
       "Configure optional 5-10% Managed Ad-Spend fee tier, monthly ad budget, target ROAS, and account manager",

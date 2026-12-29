@@ -40,6 +40,26 @@ export class HttpExceptionFilter implements ExceptionFilter {
       return;
     }
 
+    const bodyParserErr = exception as {
+      type?: string;
+      name?: string;
+      status?: number;
+      statusCode?: number;
+    } | null;
+    if (
+      bodyParserErr &&
+      (bodyParserErr.type === "entity.too.large" ||
+        bodyParserErr.name === "PayloadTooLargeError" ||
+        bodyParserErr.status === HttpStatus.PAYLOAD_TOO_LARGE ||
+        bodyParserErr.statusCode === HttpStatus.PAYLOAD_TOO_LARGE)
+    ) {
+      res.status(HttpStatus.PAYLOAD_TOO_LARGE).json({
+        ok: false,
+        error: "Payload too large.",
+      });
+      return;
+    }
+
     const req = ctx.getRequest<{ method?: string; route?: { path?: string } }>();
     const frames = exception instanceof Error ? (exception.stack?.split("\n").slice(1) ?? []) : [];
     const cause =

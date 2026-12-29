@@ -9,6 +9,7 @@ import {
   OnModuleInit,
   ServiceUnavailableException,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { DatabaseService } from "../../database/database.service";
 import type { User, ErpConnectionRecord as Connection } from "../../database/database.types";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
@@ -46,6 +47,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     private connectors: ConnectorsService,
     private ingestion: IngestionService,
     private recon: ReconciliationService,
+    private controls: PlatformControlsService,
   ) {}
   onModuleInit() {
     if (process.env.NODE_ENV !== "test" && process.env.CONNECTOR_SCHEDULER !== "off") {
@@ -68,6 +70,7 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     if (this.running || !this.db.isReady()) return;
     this.running = true;
     try {
+      if (await this.controls.isPaused("pauseConnectorSyncs")) return;
       const due = await this.db.findMany(
         "erpConnections",
         { autoSync: true, nextSyncAt: { $lte: iso() }, ...available() },
@@ -187,6 +190,11 @@ export class AutomationService implements OnModuleInit, OnModuleDestroy {
     });
   }
   async run(user: User, id: string, days?: number, scheduled = false, windowDays?: number) {
+    if (await this.controls.isPaused("pauseConnectorSyncs")) {
+      throw new ServiceUnavailableException(
+        "Connector syncs are temporarily paused by platform administration.",
+      );
+    }
     const organizationId = user.activeOrganizationId,
       runId = randomToken(16),
       started = Date.now();

@@ -1396,3 +1396,21 @@ const growthDeskSchema = new Schema({
   payload:{type:Schema.Types.Mixed,required:true}
 },{versionKey:false,collection:"growth_desk"});
 export const GrowthDeskModel=models.GrowthDesk||model("GrowthDesk",growthDeskSchema);
+
+export const PlatformControlsMongoSchema = new Schema(
+  {
+    id: { type: String, required: true, unique: true },
+    pauseSignups: { type: Boolean, default: false },
+    pauseOutboundAlerts: { type: Boolean, default: false },
+    pauseConnectorSyncs: { type: Boolean, default: false },
+    outboundAlertsPausedAt: { type: String, default: null },
+    outboundAlertsResumedAt: { type: String, default: null },
+    updatedAt: { type: String, default: "" },
+    updatedBy: { type: String, default: "system" },
+    updatedByEmail: { type: String, default: "system" },
+    reason: { type: String, default: "Default operational state" },
+  },
+  { versionKey: false, collection: "platform_controls" },
+);
+export const PlatformControlsModel =
+  models.PlatformControls || model("PlatformControls", PlatformControlsMongoSchema);

@@ -1,5 +1,6 @@
 import { SaxesParser } from "saxes";
 import { z } from "zod";
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import { sha256Hex } from "../../common/utils/crypto.util";
 import type {
   ErpConnectionRecord as Connection,
@@ -176,11 +177,10 @@ export async function readJournal(c: Connection, token: string, p: Proof, ref: s
     "</SVFROMDATE><SVTODATE>" +
     date +
     "</SVTODATE></STATICVARIABLES></REQUESTDESC></EXPORTDATA></BODY></ENVELOPE>";
-  const response = await fetch(url, {
+  const response = await safeFetch(url.href, {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/xml" },
     body,
-    redirect: "error",
     signal: AbortSignal.timeout(20000),
   });
   if (!response.ok) throw new ProviderError("Tally export unavailable");

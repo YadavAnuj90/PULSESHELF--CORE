@@ -22,6 +22,7 @@ import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { sha256Hex } from "../../common/utils/crypto.util";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { DatabaseService } from "../../database/database.service";
 import type { User, QCommPlatform } from "../../database/database.types";
 import { check } from "../tax/finance";
@@ -86,6 +87,7 @@ export class MarketplaceController {
   constructor(
     private db: DatabaseService,
     private collection: CollectionService,
+    private controls: PlatformControlsService,
   ) {}
   private async context(u: User, write = false) {
     const organizationId = u.activeOrganizationId;
@@ -359,8 +361,14 @@ export class MarketplaceController {
     const parsed = controls.safeParse(raw);
     check(parsed.success, "Check the marketplace, interval, threshold and settings revision.");
     const a = parsed.data;
-    if (a.action === "sync")
+    if (a.action === "sync") {
+      if (await this.controls.isPaused("pauseConnectorSyncs")) {
+        throw new ServiceUnavailableException(
+          "Connector syncs are temporarily paused by platform administration.",
+        );
+      }
       return this.collection.run(u, a.platform, a.stream, this.stock, false, true);
+    }
     return this.collection.update(u, a);
   }
   private stock = (u: User, platform: QCommPlatform, sheet = false) =>
@@ -373,6 +381,13 @@ export class MarketplaceController {
   async write(@CurrentUser() u: User, @Body() raw: unknown) {
     const parsed = command.safeParse(raw);
     check(parsed.success, "Choose a marketplace and a valid source");
+    if (parsed.data.kind === "pull" || parsed.data.kind === "sheet") {
+      if (await this.controls.isPaused("pauseConnectorSyncs")) {
+        throw new ServiceUnavailableException(
+          "Connector syncs are temporarily paused by platform administration.",
+        );
+      }
+    }
     if (parsed.data.kind === "pull") {
       await this.context(u, true);
       return this.collection.run(u, parsed.data.platform, "stock", this.stock);
@@ -756,6 +771,7 @@ export class MarketplaceController {
     if (this.busy) return;
     this.busy = true;
     try {
+      if (await this.controls.isPaused("pauseConnectorSyncs")) return;
       await this.collection.tick(this.stock);
     } finally {
       this.busy = false;

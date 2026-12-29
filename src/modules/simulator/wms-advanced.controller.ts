@@ -98,6 +98,7 @@ export class WmsAdvancedController {
     batches: { id: string; internalSku: string; batchNumber: string; warehouseLocation: string; expiryDate: string; manufacturedDate: string; qtyAvailable: number }[],
     finance: boolean,
     fullLedger = false,
+    canManagePermissions = false,
   ) {
     const state = reconstructWmsState(history);
     const expiryByBatch=new Map<string,string>();
@@ -153,6 +154,7 @@ export class WmsAdvancedController {
       ok: true,
       version: state.version,
       canConfigure: finance,
+      canManagePermissions,
       summary: {
         warehouses: warehouses.length,
         bins: bins.length,
@@ -191,13 +193,13 @@ export class WmsAdvancedController {
   @ApiOkResponse({ description: "Advanced WMS snapshot." })
   async read(@CurrentUser() user: User) {
     return this.db.readSnapshot(async () => {
-      const { finance, organizationId } = await this.scope(user);
+      const { finance, role, organizationId } = await this.scope(user);
       const [history, skus, batches] = await Promise.all([
         this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } }),
         this.db.findMany("skus", { organizationId }),
         this.db.findMany("inventoryBatches", { organizationId }),
       ]);
-      return this.buildSnapshot(history, skus, batches, finance);
+      return this.buildSnapshot(history, skus, batches, finance, false, role === "founder");
     });
   }
 
@@ -379,7 +381,7 @@ export class WmsAdvancedController {
   }
 
   @Post("permissions")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Assign warehouse-level operational permissions to a team member" })
   @ApiZodBody(WarehousePermissionSchema)
   @ApiOkResponse({ description: "Saved warehouse permission." })
@@ -846,13 +848,13 @@ export class WmsAdvancedController {
     const resolved =
       type === "locations" || type === "ledger" || type === "transfers" ? type : "balances";
     const { fileName, csv } = await this.db.readSnapshot(async () => {
-      const { finance, organizationId } = await this.scope(user);
+      const { finance, role, organizationId } = await this.scope(user);
       const [history, skus, batches] = await Promise.all([
         this.db.findMany("operationsEvents", { organizationId }, { sort: { sequence: 1 } }),
         this.db.findMany("skus", { organizationId }),
         this.db.findMany("inventoryBatches", { organizationId }),
       ]);
-      const snap = this.buildSnapshot(history, skus, batches, finance, true);
+      const snap = this.buildSnapshot(history, skus, batches, finance, true, role === "founder");
       return buildWmsExportCsv(resolved, snap);
     });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

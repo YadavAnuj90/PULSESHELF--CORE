@@ -302,7 +302,7 @@ export class WorkspaceService {
           userId: dbUser.id,
           name: dbUser.name,
           email: dbUser.email,
-          role: dbUser.role === "ca" ? "ca" : "founder",
+          role: "founder",
           joinedAt: now,
         },
       ],
@@ -375,6 +375,24 @@ export class WorkspaceService {
   }
 
   async updateSettings(user: User, dto: UpdateWorkspaceSettingsDto) {
+    const currentOrg = await this.db.findOne("organizations", {
+      id: user.activeOrganizationId,
+    });
+    if (!currentOrg) throw new NotFoundException("Organization not found.");
+
+    const effectiveRole = resolveEffectiveRole(user, currentOrg);
+    const founderOnlyFieldsRequested =
+      dto.cogsHiddenForAgency !== undefined ||
+      dto.whatsappNumber !== undefined ||
+      dto.mondayBriefEnabled !== undefined ||
+      dto.toleranceRules !== undefined;
+
+    if (founderOnlyFieldsRequested && effectiveRole !== "founder") {
+      throw new ForbiddenException(
+        "Only a workspace founder can update COGS visibility, WhatsApp alert settings, or auto write-off tolerance rules.",
+      );
+    }
+
     const patch: Partial<Organization> = {};
     if (dto.cogsHiddenForAgency !== undefined) {
       patch.cogsHiddenForAgency = dto.cogsHiddenForAgency;
@@ -389,58 +407,52 @@ export class WorkspaceService {
       patch.gstin = dto.gstin || undefined;
     }
     if (dto.tallyLedgers !== undefined) {
-      const currentOrg = await this.db.findOne("organizations", {
-        id: user.activeOrganizationId,
-      });
       patch.tallyLedgers = {
         salesPrefix:
           dto.tallyLedgers.salesPrefix ??
-          currentOrg?.tallyLedgers?.salesPrefix ??
-          `${currentOrg?.name ?? "Brand"} - Q-Comm Taxable Sales`,
+          currentOrg.tallyLedgers?.salesPrefix ??
+          `${currentOrg.name} - Q-Comm Taxable Sales`,
         commissionLedger:
           dto.tallyLedgers.commissionLedger ??
-          currentOrg?.tallyLedgers?.commissionLedger ??
+          currentOrg.tallyLedgers?.commissionLedger ??
           "Q-Comm Platform Commission & Dark-Store Fees",
         adSpendLedger:
           dto.tallyLedgers.adSpendLedger ??
-          currentOrg?.tallyLedgers?.adSpendLedger ??
+          currentOrg.tallyLedgers?.adSpendLedger ??
           "Q-Comm Performance Marketing & Visibility",
         inputGstLedger:
           dto.tallyLedgers.inputGstLedger ??
-          currentOrg?.tallyLedgers?.inputGstLedger ??
+          currentOrg.tallyLedgers?.inputGstLedger ??
           "Input GST on Marketplace Services (18% GSTR-2B)",
         sec52TcsLedger:
           dto.tallyLedgers.sec52TcsLedger ??
-          currentOrg?.tallyLedgers?.sec52TcsLedger ??
+          currentOrg.tallyLedgers?.sec52TcsLedger ??
           "Section 52 GST TCS Receivable (GSTR-8)",
         tds194OLedger:
           dto.tallyLedgers.tds194OLedger ??
-          currentOrg?.tallyLedgers?.tds194OLedger ??
+          currentOrg.tallyLedgers?.tds194OLedger ??
           "Section 194-O Income Tax TDS Receivable (26AS)",
         claimsSuspenseLedger:
           dto.tallyLedgers.claimsSuspenseLedger ??
-          currentOrg?.tallyLedgers?.claimsSuspenseLedger ??
+          currentOrg.tallyLedgers?.claimsSuspenseLedger ??
           "Q-Comm Claims Receivable (Suspense)",
         bankClearingLedger:
           dto.tallyLedgers.bankClearingLedger ??
-          currentOrg?.tallyLedgers?.bankClearingLedger ??
+          currentOrg.tallyLedgers?.bankClearingLedger ??
           "Q-Comm Settlement Bank Clearing",
       };
     }
     if (dto.toleranceRules !== undefined) {
-      const currentOrg = await this.db.findOne("organizations", {
-        id: user.activeOrganizationId,
-      });
       patch.toleranceRules = {
         minClaimInr:
-          dto.toleranceRules.minClaimInr ?? currentOrg?.toleranceRules?.minClaimInr ?? 150,
+          dto.toleranceRules.minClaimInr ?? currentOrg.toleranceRules?.minClaimInr ?? 150,
         roundingTolerancePct:
           dto.toleranceRules.roundingTolerancePct ??
-          currentOrg?.toleranceRules?.roundingTolerancePct ??
+          currentOrg.toleranceRules?.roundingTolerancePct ??
           0.5,
         autoWriteOffWithinTolerance:
           dto.toleranceRules.autoWriteOffWithinTolerance ??
-          currentOrg?.toleranceRules?.autoWriteOffWithinTolerance ??
+          currentOrg.toleranceRules?.autoWriteOffWithinTolerance ??
           true,
       };
     }

@@ -678,6 +678,10 @@ describe("Growth intelligence, advertising and founder overview", () => {
       await req("put", ads + "/managed-config", caAuth, {
         enabled: true,
         feePercentage: 7.5,
+      }).expect(403);
+      await req("put", ads + "/managed-config", founderAuth, {
+        enabled: true,
+        feePercentage: 7.5,
       }).expect(200);
       const r = await req("get", ads + "/managed-summary?month=2026-05", agencyAuth).expect(200);
       expect(r.body.summary.calculatedManagementFeePaise).toBe(22127);

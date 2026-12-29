@@ -49,9 +49,9 @@ export class TeamController {
 
   @Post("invite")
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiAuthSecurity()
-  @ApiOperation({ summary: "Invite a team member (founder, ca, ops, or agency_buyer)" })
+  @ApiOperation({ summary: "Invite a team member (founder, ca, ops, or agency_buyer) — Founder only" })
   @ApiZodBody(CreateInviteSchema)
   @ApiOkResponse({ description: "Invitation created and email dispatched." })
   @ApiValidationError()
@@ -94,9 +94,9 @@ export class TeamController {
 
   @Patch("members/:userId/role")
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiAuthSecurity()
-  @ApiOperation({ summary: "Change member role (enforces Last-Founder Guard and logs diff to AuditLog)" })
+  @ApiOperation({ summary: "Change member role (Founder only; enforces Last-Founder Guard and logs diff to AuditLog)" })
   @ApiParam({ name: "userId", description: "Target member user ID" })
   @ApiZodBody(UpdateMemberRoleSchema)
   @ApiOkResponse({ description: "Member role updated; stale JWT role overridden immediately on next request." })
@@ -111,9 +111,9 @@ export class TeamController {
 
   @Delete("members/:userId")
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiAuthSecurity()
-  @ApiOperation({ summary: "Immediately revoke member access from organization (enforces Last-Founder Guard)" })
+  @ApiOperation({ summary: "Immediately revoke member access from organization (Founder only; enforces Last-Founder Guard)" })
   @ApiParam({ name: "userId", description: "Target member user ID" })
   @ApiOkResponse({ description: "Member removed and access revoked immediately." })
   revokeMember(@CurrentUser() user: User, @Param("userId") userId: string) {

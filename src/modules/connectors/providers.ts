@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ENV } from "../../config/env.config";
 import {
+  safeFetch,
+  validateOutboundUrlSyntax,
+} from "../../common/utils/ssrf-guard.util";
+import {
   encryptSecret,
   decryptSecret,
   randomToken,
@@ -36,25 +40,18 @@ export function endpoint(c: Connection) {
   const raw = c.endpointUrl || "";
   let u: URL;
   try {
-    u = new URL(raw);
+    u = validateOutboundUrlSyntax(raw);
   } catch {
-    throw new ProviderError("Configure a connector endpoint");
+    throw new ProviderError("Endpoint must be an approved HTTPS public connector URL");
   }
   const allowed = (process.env.CONNECTOR_ENDPOINTS || "").split(",").map((x) => x.trim());
   const shop =
     c.provider === "SHOPIFY" && /^[a-z0-9-]+\.myshopify\.com$/.test(u.hostname) && !u.port;
-  const tally =
-    c.provider === "TALLY_PRIME" &&
-    u.protocol === "http:" &&
-    ["127.0.0.1", "localhost"].includes(u.hostname);
   if (
     (c.provider === "SHOPIFY" && !shop) ||
-    u.username ||
-    u.password ||
     u.hash ||
     u.search ||
-    (!shop && !allowed.includes(raw)) ||
-    (u.protocol !== "https:" && !tally)
+    (!shop && !allowed.includes(raw))
   )
     throw new ProviderError("Endpoint must be an approved connector URL");
   return u;
@@ -66,9 +63,8 @@ export async function providerJson(
 ): Promise<unknown> {
   for (let attempt = 0; ; attempt++) {
     try {
-      const response = await fetch(url, {
+      const response = await safeFetch(url, {
         ...opts,
-        redirect: "error",
         signal: AbortSignal.timeout(20000),
       });
       if (response.status === 401 || response.status === 403)

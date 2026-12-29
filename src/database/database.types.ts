@@ -132,6 +132,8 @@ export type AuditAction =
   | "PLATFORM_ORG_SUSPENDED"
   | "PLATFORM_ORG_UNSUSPENDED"
   | "PLATFORM_CUSTOMER_SESSIONS_REVOKED"
+  | "PLATFORM_ORG_SESSIONS_REVOKED"
+  | "PLATFORM_EMERGENCY_SWITCH_UPDATED"
   | "PLATFORM_STAFF_INVITED"
   | "PLATFORM_STAFF_ROLE_CHANGED"
   | "PLATFORM_STAFF_DEACTIVATED"
@@ -1326,6 +1328,20 @@ export interface DatabaseSchema {
   platformInvites: PlatformInvite[];
   platformSessions: PlatformSession[];
   platformMfaChallenges: PlatformMfaChallenge[];
+  platformControls: PlatformControlsRecord[];
+}
+
+export interface PlatformControlsRecord {
+  id: "global";
+  pauseSignups: boolean;
+  pauseOutboundAlerts: boolean;
+  pauseConnectorSyncs: boolean;
+  outboundAlertsPausedAt?: string | null;
+  outboundAlertsResumedAt?: string | null;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByEmail: string;
+  reason: string;
 }
 
 export interface SessionPayload {

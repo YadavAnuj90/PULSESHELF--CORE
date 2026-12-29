@@ -39,6 +39,7 @@ import {
   PlatformMfaChallengeModel,
   PlatformSessionModel,
   PlatformUserModel,
+  PlatformControlsModel,
   PoRecordModel,
   PromoEventModel,
   RateCardModel,
@@ -124,6 +125,7 @@ const EMPTY_DB: DatabaseSchema = {
   platformInvites: [],
   platformSessions: [],
   platformMfaChallenges: [],
+  platformControls: [],
   growthKeywords: [],
   growthRankObservations: [],
   growthPriceObservations: [],
@@ -196,6 +198,7 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   platformInvites: PlatformInviteModel,
   platformSessions: PlatformSessionModel,
   platformMfaChallenges: PlatformMfaChallengeModel,
+  platformControls: PlatformControlsModel,
 };
 
 function stripMongoInternal<T>(doc: Record<string, unknown> | null | undefined): T | null {
@@ -399,6 +402,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       platformInvites: parsed.platformInvites ?? [],
       platformSessions: parsed.platformSessions ?? [],
       platformMfaChallenges: parsed.platformMfaChallenges ?? [],
+      platformControls: parsed.platformControls ?? [],
       growthKeywords: parsed.growthKeywords ?? [],
       growthRankObservations: parsed.growthRankObservations ?? [],
       growthPriceObservations: parsed.growthPriceObservations ?? [],

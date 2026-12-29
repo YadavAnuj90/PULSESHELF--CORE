@@ -26,14 +26,66 @@ export interface AuthenticatedRequest extends Request {
   canViewCogs?: boolean;
 }
 
-export function extractToken(req: Request): string | null {
+export function extractTokenWithSource(req: Request): { token: string | null; source: "bearer" | "cookie" | null } {
   const auth = req.headers.authorization;
   if (auth && auth.startsWith("Bearer ")) {
     const bearer = auth.slice(7).trim();
-    if (bearer) return bearer;
+    if (bearer) return { token: bearer, source: "bearer" };
   }
   const cookieToken = (req.cookies as Record<string, string> | undefined)?.[ENV.cookieName];
-  return cookieToken ?? null;
+  if (cookieToken) return { token: cookieToken, source: "cookie" };
+  return { token: null, source: null };
+}
+
+export function extractToken(req: Request): string | null {
+  return extractTokenWithSource(req).token;
+}
+
+function getAllowedCustomerOrigins(req: Request): Set<string> {
+  const allowed = new Set<string>();
+  for (const origin of ENV.corsOrigins) {
+    try {
+      allowed.add(new URL(origin).origin);
+    } catch {
+      allowed.add(origin);
+    }
+  }
+  if (ENV.appPublicUrl) {
+    try {
+      allowed.add(new URL(ENV.appPublicUrl).origin);
+    } catch {
+      // ignore malformed env
+    }
+  }
+  const host = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+  if (host) {
+    allowed.add(`http://${host}`);
+    allowed.add(`https://${host}`);
+  }
+  return allowed;
+}
+
+function assertTrustedCookieWriteOrigin(req: Request): void {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase())) return;
+  const allowed = getAllowedCustomerOrigins(req);
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (originHeader) {
+    if (!allowed.has(originHeader)) {
+      throw new ForbiddenException("Untrusted origin for cookie-authenticated request.");
+    }
+    return;
+  }
+  const refererHeader = typeof req.headers.referer === "string" ? req.headers.referer.trim() : "";
+  if (refererHeader) {
+    try {
+      const refOrigin = new URL(refererHeader).origin;
+      if (!allowed.has(refOrigin)) {
+        throw new ForbiddenException("Untrusted referer for cookie-authenticated request.");
+      }
+    } catch {
+      throw new ForbiddenException("Untrusted referer for cookie-authenticated request.");
+    }
+  }
 }
 
 @Injectable()
@@ -42,9 +94,13 @@ export class JwtAuthGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<AuthenticatedRequest>();
-    const token = extractToken(req);
+    const { token, source } = extractTokenWithSource(req);
     if (!token) {
       throw new UnauthorizedException("Authentication required. Please log in.");
+    }
+
+    if (source === "cookie") {
+      assertTrustedCookieWriteOrigin(req);
     }
 
     const session = verifyJwt(token);
@@ -163,11 +219,14 @@ export class OptionalJwtAuthGuard implements CanActivate {
         id: user.activeOrganizationId || session.orgId,
       });
       if (org && org.memberIds.includes(user.id)) {
-        const billing=await account(this.db,org);
-    const effectiveRole = resolveEffectiveRole(user, org);
-        req.organization = org;
-        req.effectiveRole = effectiveRole;
-        req.canViewCogs = canRoleViewCogs(effectiveRole, org);
+        try {
+          const effectiveRole = resolveEffectiveRole(user, org);
+          req.organization = org;
+          req.effectiveRole = effectiveRole;
+          req.canViewCogs = canRoleViewCogs(effectiveRole, org);
+        } catch {
+          req.canViewCogs = false;
+        }
       }
     }
     return true;

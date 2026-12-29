@@ -175,14 +175,26 @@ describe("PulseShelf Deep Milestone 8 — Zero-Touch Zoho/Tally Push, Minutes Ad
     };
     expect(decrypted.secretToken).toBe(rawZohoSecret);
 
-    // TallyPrime & Unicommerce connectors
-    const createTally = await request(app.getHttpServer())
+    // CA cannot create connectors (Founder only), then Founder creates TallyPrime bridge
+    await request(app.getHttpServer())
       .post("/api/connectors")
       .set("Authorization", `Bearer ${caToken}`)
       .send({
         provider: "TALLY_PRIME",
+        label: "CA Blocked Tally",
+        endpointUrl: "https://tally.example.org",
+        secretToken: "tally-bridge-key-01",
+      })
+      .expect(403);
+
+    // TallyPrime & Unicommerce connectors (created by Founder)
+    const createTally = await request(app.getHttpServer())
+      .post("/api/connectors")
+      .set("Authorization", `Bearer ${founderToken}`)
+      .send({
+        provider: "TALLY_PRIME",
         label: "TallyPrime Local Gateway",
-        endpointUrl: "http://localhost:9000",
+        endpointUrl: "https://tally.example.org",
         secretToken: "tally-bridge-key-01",
       })
       .expect(201);

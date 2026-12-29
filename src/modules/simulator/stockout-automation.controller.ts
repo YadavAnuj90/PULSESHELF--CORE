@@ -12,8 +12,10 @@ import {
   Post,
   Query,
   Res,
+  ServiceUnavailableException,
   UseGuards,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { ApiOkResponse, ApiOperation, ApiProduces, ApiQuery, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { randomUUID } from "node:crypto";
@@ -22,6 +24,7 @@ import { Roles } from "../../common/decorators/roles.decorator";
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard";
 import { RolesGuard } from "../../common/guards/roles.guard";
 import { ApiAuthSecurity, ApiZodBody } from "../../common/swagger/zod-openapi.util";
+import { assertSafePublicUrl } from "../../common/utils/ssrf-guard.util";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
 import { DatabaseService } from "../../database/database.service";
 import type { User } from "../../database/database.types";
@@ -103,6 +106,7 @@ export class StockoutAutomationController {
   constructor(
     private readonly db: DatabaseService,
     private readonly emailService: EmailService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   private timer?: ReturnType<typeof setInterval>;
@@ -122,6 +126,7 @@ export class StockoutAutomationController {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      if (await this.controls.isPaused("pauseOutboundAlerts")) return;
       for (const org of await this.db.findMany("organizations", {})) {
         if (org.suspended || org.workspaceMode === "SANDBOX") continue;
         try {
@@ -336,6 +341,7 @@ export class StockoutAutomationController {
     userId: string,
     finance: boolean,
     now: number,
+    canManageChannels = false,
   ) {
     const state = reconstructAutomationState(data.history);
     const { alerts } = evaluateStockoutAlerts({
@@ -368,6 +374,7 @@ export class StockoutAutomationController {
       ok: true,
       now,
       canConfigure: finance,
+      canManageChannels,
       schedulerEnabled: process.env.STOCKOUT_SCHEDULER !== "off" && process.env.NODE_ENV !== "test",
       pushPublicKey: process.env.WEB_PUSH_RELAY_URL ? process.env.WEB_PUSH_PUBLIC_KEY || "" : "",
       summary: {
@@ -438,9 +445,9 @@ export class StockoutAutomationController {
   @ApiOkResponse({ description: "Stockout alert automation command center snapshot." })
   async read(@CurrentUser() user: User) {
     return this.db.readSnapshot(async () => {
-      const { finance, organizationId } = await this.scope(user);
+      const { finance, role, organizationId } = await this.scope(user);
       const data = await this.loadWorkspaceData(organizationId);
-      return this.buildSnapshot(data, user.id, finance, Date.now());
+      return this.buildSnapshot(data, user.id, finance, Date.now(), role === "founder");
     });
   }
 
@@ -572,8 +579,11 @@ export class StockoutAutomationController {
     return this.execute(user, parsed.data.dispatch !== false, false);
   }
   private async execute(user: User, shouldDispatch: boolean, scheduled: boolean) {
+    const alertsPaused = await this.controls.isPaused("pauseOutboundAlerts");
+    if (scheduled && alertsPaused) return { ok: true, paused: true };
+    const effectiveDispatch = shouldDispatch && !alertsPaused;
     return this.withDelivery(user, async (send) => {
-      const { organizationId, finance } = await this.scope(user);
+      const { organizationId, finance, role } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const data = await this.loadWorkspaceData(organizationId);
       const state = reconstructAutomationState(data.history);
@@ -708,7 +718,7 @@ export class StockoutAutomationController {
           }
 
           // Record new alert type or refresh after cooldown
-          if (shouldDispatch) existingOpen.lastAlertByType[alert.alertType] = nowIso;
+          if (effectiveDispatch) existingOpen.lastAlertByType[alert.alertType] = nowIso;
           existingOpen.lastAlertAt = nowIso;
           existingOpen.timeline.unshift({
             at: nowIso,
@@ -754,7 +764,7 @@ export class StockoutAutomationController {
           recentClosed.estimatedLostSalesPaisa = alert.estimatedLostSalesPaisa;
           recentClosed.recommendedReplenishmentUnits = alert.recommendedReplenishmentUnits;
           recentClosed.lastAlertAt = nowIso;
-          recentClosed.lastAlertByType = { [alert.alertType]: shouldDispatch ? nowIso : null };
+          recentClosed.lastAlertByType = { [alert.alertType]: effectiveDispatch ? nowIso : null };
           recentClosed.reopenedAt = nowIso;
           recentClosed.reopenCount += 1;
           recentClosed.resolvedAt = null;
@@ -827,7 +837,7 @@ export class StockoutAutomationController {
           lastEscalatedAt: null,
           suppressedCount: 0,
           lastSuppressedAt: null,
-          lastAlertByType: { [alert.alertType]: shouldDispatch ? nowIso : null },
+          lastAlertByType: { [alert.alertType]: effectiveDispatch ? nowIso : null },
           overdue: false,
           rootCause: null,
           evidence: [],
@@ -885,26 +895,31 @@ export class StockoutAutomationController {
           });
           changedIncidentIds.add(inc.id);
           incidentsAutoClosed += 1;
-          pendingDispatches.push({
-            alertType: "RESTOCK_CONFIRMED",
-            severity: "INFO",
-            dedupKey: `${inc.locationKey}|RESTOCK_CONFIRMED`,
-            incidentId: inc.id,
-            title: `Restock confirmed — ${inc.platform} (${inc.sku})`,
-            messageText: formatStockoutAlertMessage(
-              {
-                ...inc,
-                alertType: "RESTOCK_CONFIRMED",
-                severity: "INFO",
-                onHandUnits: restock.qty,
-                recommendedReplenishmentUnits: 0,
-                assignedOwner: inc.ownerName,
-              },
-              true,
-            ),
-            isEscalation: false,
-          });
-        } else if (shouldDispatch && shouldAutoEscalate(inc, state.rules, now)) {
+          const hadDispatchedAlert = Object.values(inc.lastAlertByType ?? {}).some((v) =>
+            Boolean(v),
+          );
+          if (hadDispatchedAlert) {
+            pendingDispatches.push({
+              alertType: "RESTOCK_CONFIRMED",
+              severity: "INFO",
+              dedupKey: `${inc.locationKey}|RESTOCK_CONFIRMED`,
+              incidentId: inc.id,
+              title: `Restock confirmed — ${inc.platform} (${inc.sku})`,
+              messageText: formatStockoutAlertMessage(
+                {
+                  ...inc,
+                  alertType: "RESTOCK_CONFIRMED",
+                  severity: "INFO",
+                  onHandUnits: restock.qty,
+                  recommendedReplenishmentUnits: 0,
+                  assignedOwner: inc.ownerName,
+                },
+                true,
+              ),
+              isEscalation: false,
+            });
+          }
+        } else if (effectiveDispatch && shouldAutoEscalate(inc, state.rules, now)) {
           inc.escalationLevel += 1;
           inc.status = "ESCALATED";
           inc.lastEscalatedAt = nowIso;
@@ -940,7 +955,7 @@ export class StockoutAutomationController {
       let deliveriesSent = 0;
       let deliveriesFailed = 0;
       let deliveriesPending = 0;
-      if (shouldDispatch) {
+      if (effectiveDispatch) {
         for (const item of pendingDispatches) {
           for (const ch of effectiveChannels) {
             if (!channelMatchesAlert(ch, item.alertType, item.severity, item.isEscalation)) {
@@ -971,7 +986,7 @@ export class StockoutAutomationController {
       }
 
       const summary: EvaluationSummary = {
-        dispatch: shouldDispatch,
+        dispatch: effectiveDispatch,
         id: `evl_${randomUUID().slice(0, 10)}`,
         ranAt: nowIso,
         actor: user.email,
@@ -988,7 +1003,7 @@ export class StockoutAutomationController {
       payloads.push({ kind: "saEvaluation", summary });
 
       await this.appendEvents(user, data.history, payloads);
-      const snapshot = this.buildSnapshot(data, user.id, finance, now);
+      const snapshot = this.buildSnapshot(data, user.id, finance, now, role === "founder");
       return {
         ...snapshot,
         evaluation: summary,
@@ -1026,7 +1041,7 @@ export class StockoutAutomationController {
   }
 
   @Post("channels")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({
     summary:
       "Create or update a notification channel (In-App, Email, WhatsApp, SMS, Slack, Teams, Webhook, Web Push)",
@@ -1040,6 +1055,7 @@ export class StockoutAutomationController {
     if (["SLACK", "TEAMS", "WEBHOOK"].includes(input.type) && input.target) {
       try {
         validateWebhookUrl(input.target);
+        await assertSafePublicUrl(input.target, { allowOfflineMockExample: true });
       } catch (e) {
         throw new BadRequestException((e as Error).message);
       }
@@ -1105,7 +1121,7 @@ export class StockoutAutomationController {
   }
 
   @Delete("channels/:id")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Delete a configured notification channel" })
   @ApiOkResponse({ description: "Channel removed." })
   async deleteChannel(@CurrentUser() user: User, @Param("id") id: string) {
@@ -1127,10 +1143,15 @@ export class StockoutAutomationController {
   }
 
   @Post("channels/:id/test")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Send a formatted stockout test alert to a notification channel" })
   @ApiOkResponse({ description: "Delivery receipt for the test dispatch." })
   async testChannel(@CurrentUser() user: User, @Param("id") id: string) {
+    if (await this.controls.isPaused("pauseOutboundAlerts")) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     return this.withDelivery(user, async (send) => {
       const { organizationId } = await this.scope(user, true);
       await this.db.lockFinance(organizationId);
@@ -1195,6 +1216,7 @@ export class StockoutAutomationController {
     check(parsed.success, "Valid Web Push endpoint and encryption keys are required.");
     try {
       validateWebhookUrl(parsed.data.endpoint);
+      await assertSafePublicUrl(parsed.data.endpoint, { allowOfflineMockExample: true });
     } catch (e) {
       throw new BadRequestException((e as Error).message);
     }
@@ -1407,7 +1429,7 @@ export class StockoutAutomationController {
     const parsed = EscalateIncidentSchema.safeParse(raw);
     check(parsed.success, "Provide an escalation reason (min 3 characters).");
     return this.withDelivery(user, async (send) => {
-      const { organizationId, finance } = await this.scope(user);
+      const { organizationId, finance, role } = await this.scope(user);
       await this.db.lockFinance(organizationId);
       const history = await this.db.findMany(
         "operationsEvents",

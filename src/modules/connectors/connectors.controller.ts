@@ -76,7 +76,7 @@ export class ConnectorsController {
   }
 
   @Get("oauth/url")
-  @Roles("founder", "ca", "ops")
+  @Roles("founder")
   @ApiOperation({ summary: "Generate OAuth authorization URL for Gmail or Outlook inbox sync" })
   @ApiQuery({ name: "provider", required: false, enum: ["GMAIL_INBOX", "OUTLOOK_INBOX"] })
   @ApiOkResponse({ description: "Authorization redirect URL and signed state." })
@@ -88,7 +88,7 @@ export class ConnectorsController {
 
   @Post("oauth/exchange")
   @HttpCode(200)
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Complete OAuth code exchange and vault encrypted refresh token" })
   @ApiZodBody(OAuthSchema)
   @ApiOkResponse({ description: "OAuth connection persisted." })
@@ -143,7 +143,7 @@ export class ConnectorsController {
     return this.automation.schedule(user, id, dto);
   }
   @Post()
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Create or update encrypted ERP, inbox, or marketplace connector" })
   @ApiZodBody(UpsertConnectorSchema)
   @ApiOkResponse({ description: "Connector saved with keyVersion-1 AES-256-GCM encryption." })
@@ -156,7 +156,7 @@ export class ConnectorsController {
   }
 
   @Delete(":id")
-  @Roles("founder", "ca")
+  @Roles("founder")
   @ApiOperation({ summary: "Delete connector and vaulted OAuth credentials" })
   @ApiParam({ name: "id", description: "Connector ID" })
   @ApiOkResponse({ description: "Connector removed." })

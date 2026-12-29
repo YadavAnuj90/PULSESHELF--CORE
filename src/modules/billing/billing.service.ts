@@ -8,6 +8,7 @@ import {
   Optional,
   UnauthorizedException,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import JSZip from "jszip";
 import * as crypto from "node:crypto";
 import { gateway, manageRenewal, openMandate, renewalEvent } from "./renewals";
@@ -48,6 +49,7 @@ export class BillingService {
     private readonly audit: AuditService,
     private readonly email: EmailService,
     @Optional() private readonly queue?: QueueService,
+    @Optional() private readonly controls?: PlatformControlsService,
   ) {}
 
   renew(user: User, raw: unknown) {
@@ -61,9 +63,16 @@ export class BillingService {
     );
   }
 
+  private isProductionEnv(): boolean {
+    return (
+      String(ENV.nodeEnv ?? "").trim().toLowerCase() === "production" ||
+      String(process.env.NODE_ENV ?? "").trim().toLowerCase() === "production"
+    );
+  }
+
   get isTestPaymentMode(): boolean {
     return (
-      ENV.nodeEnv !== "production" &&
+      !this.isProductionEnv() &&
       (!ENV.razorpayKeyId || ENV.razorpayKeyId.startsWith("rzp_test_"))
     );
   }
@@ -321,7 +330,7 @@ export class BillingService {
   }
 
   async completeTestPayment(user: User, invoiceId: string) {
-    if (!this.isTestPaymentMode) {
+    if (this.isProductionEnv() || !this.isTestPaymentMode) {
       throw new BadRequestException("Test payment auto-completion is disabled in production.");
     }
     const inv = await this.db.findOne("subscriptionInvoices", {
@@ -1467,6 +1476,22 @@ export class BillingService {
     }
   }
   async runBillingDunningSweep(actor?: { id: string; email: string; role: string }) {
+    if (this.controls && (await this.controls.isPaused("pauseOutboundAlerts"))) {
+      return {
+        ok: true,
+        paused: true,
+        evaluated: 0,
+        sentCount: 0,
+        skippedDuplicateCount: 0,
+        dispatches: [] as Array<{
+          orgId: string;
+          orgName: string;
+          status: string;
+          recipient: string;
+          driver: string;
+        }>,
+      };
+    }
     const [orgs, users] = await Promise.all([
       this.db.findMany("organizations", {}),
       this.db.findMany("users", {}),

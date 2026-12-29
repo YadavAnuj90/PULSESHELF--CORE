@@ -9,9 +9,12 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
   type OnModuleDestroy,
   type OnModuleInit,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { ENV } from "../../config/env.config";
 import { randomToken } from "../../common/utils/crypto.util";
 import { DatabaseService } from "../../database/database.service";
@@ -30,6 +33,7 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     private readonly email: EmailService,
     private readonly audit: AuditService,
     private readonly weekly: WeeklyService,
+    @Optional() private readonly controls?: PlatformControlsService,
   ) {}
 
   onModuleInit() {
@@ -39,10 +43,16 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       const key = this.getIsoWeekKey(new Date(now));
       if (!deliveryDue(now) || key === this.lastWeeklyRunKey) return;
       this.lastWeeklyRunKey = key;
-      void this.runScheduledDispatch().catch(() => {
-        this.lastWeeklyRunKey = "";
-        this.logger.warn("Weekly delivery sweep interrupted.");
-      });
+      void this.runScheduledDispatch()
+        .then((res) => {
+          if (res && "paused" in res && res.paused) {
+            this.lastWeeklyRunKey = "";
+          }
+        })
+        .catch(() => {
+          this.lastWeeklyRunKey = "";
+          this.logger.warn("Weekly delivery sweep interrupted.");
+        });
     };
     this.schedulerHandle = setInterval(tick, 60000);
     tick();
@@ -203,6 +213,11 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     isoWeek?: string,
     reserved?: BriefLog,
   ): Promise<BriefLog> {
+    if (this.controls && (await this.controls.isPaused("pauseOutboundAlerts"))) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     const isEmail = recipient.includes("@");
     let status: BriefLog["status"] = "SENT_SIMULATED";
     let externalMessageId: string | undefined;
@@ -314,6 +329,11 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async sendTestBrief(user: User, recipientOverride?: string) {
+    if (this.controls && (await this.controls.isPaused("pauseOutboundAlerts"))) {
+      throw new ServiceUnavailableException(
+        "Outbound alerts are temporarily paused by platform administration.",
+      );
+    }
     const { org, previewText } = await this.composeBriefForOrg(user.activeOrganizationId);
     if (org.workspaceMode === "SANDBOX")
       throw new BadRequestException("Sandbox reports are preview only.");
@@ -347,6 +367,17 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
     orgId?: string,
     opts?: { force?: boolean; isoWeek?: string; from?: string },
   ) {
+    if (this.controls && (await this.controls.isPaused("pauseOutboundAlerts"))) {
+      return {
+        ok: true,
+        paused: true,
+        isoWeek: this.getIsoWeekKey(),
+        dispatched: 0,
+        skippedDuplicateCount: 0,
+        failedCount: 0,
+        logs: [] as BriefLog[],
+      };
+    }
     const isoWeek = this.getIsoWeekKey();
     const from = weekStart();
     if (opts?.from && opts.from !== from)

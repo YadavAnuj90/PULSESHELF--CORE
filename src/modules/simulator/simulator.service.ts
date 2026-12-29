@@ -1,4 +1,5 @@
 import { storeKey, storeReport } from "./store-intelligence";
+import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
 import {capacity} from "../billing/policy";
 import {event,observation as observeStock} from "./operations";
@@ -7,7 +8,9 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import PDFDocument from "pdfkit";
 import { randomToken } from "../../common/utils/crypto.util";
 import { canRoleViewCogs, resolveEffectiveRole } from "../../common/utils/rbac.util";
@@ -52,6 +55,7 @@ export class SimulatorService {
   constructor(
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   private async withBatchLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
@@ -1460,10 +1464,15 @@ export class SimulatorService {
     type Observation={monitorId:string;status:string;onHandEstimate?:number;etaMinutes?:number;observedAt?:string}
     const data=new Map<string,Observation>(overrideMap)
     if(dto.liveProbe){
+      if (await this.controls.isPaused("pauseConnectorSyncs")) {
+        throw new ServiceUnavailableException(
+          "Connector syncs are temporarily paused by platform administration.",
+        );
+      }
       const url=process.env.PINCODE_TELEMETRY_API_URL
       if(!url)throw new BadRequestException("No PIN telemetry provider configured. Availability unknown.")
       try{
-        const resp=await fetch(url,{method:"POST",signal:AbortSignal.timeout(12000),headers:{"Content-Type":"application/json",...(process.env.PINCODE_TELEMETRY_API_KEY?{Authorization:"Bearer "+process.env.PINCODE_TELEMETRY_API_KEY}:{})},body:JSON.stringify({organizationId:orgId,monitors:activeMonitors.map(({id,platform,pinCode,internalSku})=>({monitorId:id,platform,pinCode,internalSku}))})})
+        const resp=await safeFetch(url,{method:"POST",signal:AbortSignal.timeout(12000),headers:{"Content-Type":"application/json",...(process.env.PINCODE_TELEMETRY_API_KEY?{Authorization:"Bearer "+process.env.PINCODE_TELEMETRY_API_KEY}:{})},body:JSON.stringify({organizationId:orgId,monitors:activeMonitors.map(({id,platform,pinCode,internalSku})=>({monitorId:id,platform,pinCode,internalSku}))})})
         if(!resp.ok)throw new Error()
         const payload=await resp.json() as {results:Observation[]}
         for(const r of payload.results){

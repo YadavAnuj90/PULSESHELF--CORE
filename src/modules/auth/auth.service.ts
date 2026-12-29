@@ -3,8 +3,10 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from "@nestjs/common";
+import { PlatformControlsService } from "../../common/services/platform-controls.service";
 import { consumeFactor } from "./identity";
 import { ENV } from "../../config/env.config";
 import {
@@ -29,6 +31,7 @@ export class AuthService {
     private readonly db: DatabaseService,
     private readonly audit: AuditService,
     private readonly email: EmailService,
+    private readonly controls: PlatformControlsService,
   ) {}
 
   sanitizeUser(u: User) {
@@ -44,6 +47,11 @@ export class AuthService {
   }
 
   async signup(dto: SignupDto) {
+    if (await this.controls.isPaused("pauseSignups")) {
+      throw new ServiceUnavailableException(
+        "New account signups are temporarily paused by platform administration.",
+      );
+    }
     const existing = await this.db.findOne("users", { email: dto.email });
     if (existing) {
       throw new ConflictException({
@@ -92,7 +100,7 @@ export class AuthService {
             userId,
             name: dto.name,
             email: dto.email,
-            role: dto.role === "ca" ? "ca" : dto.role === "agency" ? "agency_buyer" : "founder",
+            role: "founder",
             joinedAt: now,
           },
         ],

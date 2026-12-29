@@ -220,7 +220,6 @@ export class TeamService {
             { id: targetUser.id },
             {
               activeOrganizationId: org.id,
-              role: this.mapInviteRoleToUserRole(inv.role),
             }
           )) ?? targetUser;
       }
@@ -231,7 +230,24 @@ export class TeamService {
         ? org.memberIds
         : [...org.memberIds, targetUser.id];
       const members = [...(org.members ?? [])];
-      if (!members.some((m) => m.userId === targetUser!.id)) {
+      const existingMember = members.find((m) => m.userId === targetUser!.id);
+      if (existingMember) {
+        if (targetUser.id === org.ownerUserId && inv.role !== "founder") {
+          throw new ForbiddenException(
+            "Workspace Owner Guard: cannot demote the workspace owner until ownership transfer is implemented."
+          );
+        }
+        if (
+          existingMember.role === "founder" &&
+          inv.role !== "founder" &&
+          this.countActiveFounders(org) <= 1
+        ) {
+          throw new BadRequestException(
+            "Last-Founder Guard: cannot demote the sole remaining founder of this workspace."
+          );
+        }
+        existingMember.role = inv.role;
+      } else {
         members.push({
           userId: targetUser.id,
           name: targetUser.name,
@@ -330,9 +346,14 @@ export class TeamService {
         );
       }
 
-      const newRole = this.mapInviteRoleToUserRole(dto.role);
-      await this.db.updateOne("users", { id: targetUserId }, { role: newRole });
+      // Workspace Owner Guard: prevent demoting the owner until ownership transfer exists
+      if (targetUserId === org.ownerUserId && dto.role !== "founder") {
+        throw new ForbiddenException(
+          "Workspace Owner Guard: cannot demote the workspace owner until ownership transfer is implemented."
+        );
+      }
 
+      // Update role strictly on this organization's membership so other workspaces are never affected.
       if (existing) {
         existing.role = dto.role;
       } else {
@@ -389,6 +410,13 @@ export class TeamService {
       ) {
         throw new BadRequestException(
           "Last-Founder Guard: cannot remove the sole remaining founder of this workspace."
+        );
+      }
+
+      // Workspace Owner Guard: prevent removing the owner until ownership transfer exists
+      if (targetUserId === org.ownerUserId) {
+        throw new ForbiddenException(
+          "Workspace Owner Guard: cannot remove the workspace owner until ownership transfer is implemented."
         );
       }
 
