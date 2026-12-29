@@ -1,3 +1,4 @@
+import { QueueService } from "../queue/queue.service";
 import {
   Body,
   ConflictException,
@@ -34,6 +35,7 @@ import {
   type PinChange,
 } from "./pin-intelligence";
 
+let directoryVersion: string | undefined;
 function setup(events: OperationsEvent[]) {
   const territories = new Map<string, PinChange>();
   let revision = 0;
@@ -51,11 +53,17 @@ function setup(events: OperationsEvent[]) {
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles("founder", "ca", "ops")
 export class PinController {
-  constructor(private db: DatabaseService) {}
+  constructor(
+    private db: DatabaseService,
+    private queue: QueueService,
+  ) {}
   private async scope(user: User, write = false) {
     const organizationId = user.activeOrganizationId;
     const org = await this.db.findOne("organizations", { id: organizationId });
-    check(org && !org.suspended && org.workspaceMode !== "SANDBOX", "Choose an active live workspace");
+    check(
+      org && !org.suspended && org.workspaceMode !== "SANDBOX",
+      "Choose an active live workspace",
+    );
     const role = resolveEffectiveRole(user, org);
     const finance = role === "founder" || role === "ca";
     const policy = org.accessRules?.find((r) => r.userId === user.id);
@@ -78,34 +86,43 @@ export class PinController {
       .safeParse(raw);
     check(parsed.success, "Check search parameters");
     const { state, district, q, map, offset } = parsed.data;
-    const data = directory(),
-      all = Object.keys(data);
+    const data = directory();
     if (map)
       return {
         points: baseMap(),
-        total: all.length,
+        total: Object.keys(data).length,
         states: [...new Set(Object.values(data).map((a) => a[0]))].sort(),
       };
-    const districts = new Set<string>(),
-      found: string[] = [];
-    const search = q.toLowerCase();
-    for (const pin of all) {
-      const [s, d, area, , , offices] = data[pin];
-      if (state && state !== s) continue;
-      districts.add(d);
-      if (district && district !== d) continue;
-      if (
-        !search ||
-        pin.startsWith(search) ||
-        [area, s, d, ...offices].some((str) => str.toLowerCase().includes(search))
-      )
-        found.push(pin);
-    }
-    return {
-      districts: [...districts].sort(),
-      count: found.length,
-      rows: found.slice(offset, offset + 30).map(place),
-    };
+    const fingerprint = JSON.stringify([
+      (directoryVersion ??= sha256Hex(JSON.stringify(data))),
+      state,
+      district,
+      q.toLowerCase(),
+      offset,
+    ]);
+    return this.queue.postalCache(fingerprint, () => {
+      const all = Object.keys(data);
+      const districts = new Set<string>(),
+        found: string[] = [];
+      const search = q.toLowerCase();
+      for (const pin of all) {
+        const [s, d, area, , , offices] = data[pin];
+        if (state && state !== s) continue;
+        districts.add(d);
+        if (district && district !== d) continue;
+        if (
+          !search ||
+          pin.startsWith(search) ||
+          [area, s, d, ...offices].some((str) => str.toLowerCase().includes(search))
+        )
+          found.push(pin);
+      }
+      return {
+        districts: [...districts].sort(),
+        count: found.length,
+        rows: found.slice(offset, offset + 30).map(place),
+      };
+    });
   }
   @Get("pins")
   @ApiOperation({ summary: "Compare availability, observed outages and recovery by PIN and SKU" })
@@ -128,7 +145,7 @@ export class PinController {
         now,
         days,
         finance,
-        Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.stock])),
+        Object.fromEntries(states.map((s) => [s.platform, s.payload.rules.stock])),
       );
       const config = setup(events);
       const locations = [

@@ -21,20 +21,58 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
+      - name: Check browser test configuration before deploy
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy' && vars.WEB_REPOSITORY == ''
+        run: |
+          echo "::error::Configure WEB_REPOSITORY to run the required release browser tests."
+          exit 1
       - run: npm ci
       - run: npm run build
 
       - run: npm test -- --silent
       - run: npm run test:financial-mongo
+      - run: npm run test:redis
       - run: node scripts/recovery.cjs drill
       - run: node scripts/benchmark.cjs
+      - run: npm run bench:growth
+        if: inputs.operation != 'deploy'
+      - name: Validate the large workspace and concurrent users
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy'
+        run: npm run bench:growth -- --million --users --enforce
+      - run: npm audit --audit-level=low
 
       - run: docker build -t local-verify .
+  browser:
+    # Only trusted sources may use the read-only cross-repository checkout token.
+    if: github.event_name != 'pull_request' && vars.WEB_REPOSITORY != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PulseShelf-backend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.WEB_REPOSITORY }}
+          ref: ${{ vars.WEB_REF || 'main' }}
+          path: PulseShelf-web
+          token: ${{ secrets.WEB_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci && npm run build
+        working-directory: PulseShelf-backend
+      - run: npm ci && npm run test:ui && npm run lint:ui && npm run build
+        working-directory: PulseShelf-web
+      - run: npm run test:collection-ui && npm run test:pins-ui && npm run test:growth-ui -- --workspace-only
+        working-directory: PulseShelf-backend
   release:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation != 'verify'
-    needs: verify
+    if: always() && needs.verify.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.operation == 'rollback' || (inputs.operation == 'deploy' && needs.browser.result == 'success'))
+    needs: [verify, browser]
     environment: production
     runs-on: ubuntu-latest
     permissions:

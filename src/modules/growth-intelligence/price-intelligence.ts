@@ -451,6 +451,7 @@ export function computePricingDashboard({
       brand: q.brandName,
       sku: q.skuCode,
       own: q.isOwnBrand,
+      stockVerified: q.stockKnown === true,
       title: q.productTitle,
       platform: q.platform,
       city: q.city,

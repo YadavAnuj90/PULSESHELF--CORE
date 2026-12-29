@@ -1,3 +1,4 @@
+import { sheetConfig, sheetWorkspaces } from "./order-sheet";
 import { BadRequestException } from "@nestjs/common";
 import { z } from "zod";
 import Papa from "papaparse";
@@ -11,10 +12,12 @@ import {
 import type { Organization, QCommPlatform } from "../../database/database.types";
 import { istDay, type Stream } from "./coverage";
 
-const connection = grant.pick({ url: true, token: true, minutes: true, owner: true }).strict();
+const connection = grant
+  .pick({ url: true, token: true, expiresAt: true, provider: true, minutes: true, owner: true })
+  .strict();
 const dictionary = z.record(
   z.string(),
-  z.record(
+  z.partialRecord(
     platformSchema,
     z.object({ shelf: connection.optional(), ads: connection.optional() }).strict(),
   ),
@@ -24,10 +27,25 @@ export function configuredSources() {
     const growth = dictionary.parse(JSON.parse(process.env.MARKETPLACE_GROWTH_FEEDS_JSON || "{}"));
     const stock = grants();
     return {
-      orgs: new Set([...Object.keys(stock), ...Object.keys(growth)]),
+      orgs: new Set([...Object.keys(stock), ...Object.keys(growth), ...sheetWorkspaces()]),
       get(org: Organization, platform: QCommPlatform, stream: Stream) {
         const source =
           stream === "stock" ? stock[org.id]?.[platform] : growth[org.id]?.[platform]?.[stream];
+        // A server-authorized spreadsheet can back the stock stream when no direct grant exists.
+        if (!source && stream === "stock") {
+          const sheet = sheetConfig(org.id);
+          if (sheet?.owner === org.ownerUserId && sheet?.platforms?.includes(platform)) {
+            return {
+              provider: "Seller spreadsheet" as const,
+              sheet: true,
+              owner: sheet.owner,
+              minutes: sheet.minutes,
+              expiresAt: sheet.expiresAt,
+              url: "https://sheets.googleapis.com/v4/spreadsheets/" + sheet.sheetId,
+              token: sheet.refreshToken,
+            };
+          }
+        }
         if (
           !source ||
           (source.owner && source.owner !== org.ownerUserId) ||

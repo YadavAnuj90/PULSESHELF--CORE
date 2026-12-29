@@ -102,6 +102,7 @@ export type CollectionState = {
       at: number;
       stream: Stream | "all";
       action: string;
+      durationMs?: number;
       message: string;
       actor: string;
       mode: "Manual" | "Scheduled";
@@ -171,6 +172,22 @@ type Snapshot = {
   ads: GrowthAdPerformanceRecord[];
   states: CollectionState[];
 };
+// Without a target, stream freshness only needs the newest valid capture.
+// Keep the full location breakdown for explicit targets and watched keywords.
+export function coverageScopes(
+  { states, watchlist }: Pick<Snapshot, "states" | "watchlist">,
+  platform?: string,
+) {
+  const markets = platforms.filter((p) => !platform || platform === p);
+  return markets.map((market) => {
+    const targets = states
+      .filter((s) => s.platform === market)
+      .flatMap((s) => parseTargets(s.payload.rules.csv, s.platform));
+    const kinds = new Set(targets.map((t) => t.kind));
+    if (watchlist.some((w) => w.active && w.targetPlatforms.includes(market))) kinds.add("rank");
+    return { market, detailed: Array.from(kinds) };
+  });
+}
 export function coverage(input: Snapshot, now = Date.now()) {
   return platforms.map((platform) => {
     const policy = input.states.find((s) => s.platform === platform)?.payload.rules ?? defaults;

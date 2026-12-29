@@ -1,3 +1,4 @@
+import { RateLimit, platformSchema, credentialState } from "./marketplace";
 import { ServiceUnavailableException } from "@nestjs/common";
 import Papa from "papaparse";
 import { z } from "zod";
@@ -8,6 +9,10 @@ const grant = z.object({
   clientId: z.string().min(1),
   clientSecret: z.string().min(1),
   refreshToken: z.string().min(1),
+  owner: z.string().min(1).optional(),
+  expiresAt: z.string().datetime({ offset: true }).optional(),
+  platforms: z.array(platformSchema).max(5).optional(),
+  minutes: z.number().int().min(5).max(1440).optional(),
 });
 export function sheetConfig(org: string) {
   try {
@@ -16,13 +21,39 @@ export function sheetConfig(org: string) {
     return undefined;
   }
 }
+export function authorizedSheet(org: { id: string; ownerUserId: string }) {
+  const config = sheetConfig(org.id);
+  if (
+    !config ||
+    (config.owner && config.owner !== org.ownerUserId) ||
+    credentialState(config) === "Expired"
+  )
+    return;
+  return config;
+}
+export function sheetWorkspaces(): string[] {
+  try {
+    return Object.keys(JSON.parse(process.env.ORDER_SHEETS_JSON || "{}"));
+  } catch {
+    return [];
+  }
+}
+function checkResponse(response: Response) {
+  if (response.status === 429) {
+    const header = response.headers.get("retry-after") ?? "60";
+    const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+    throw new RateLimit(Date.now() + Math.max(1000, Math.min(86400000, delay || 60000)));
+  }
+  if (!response.ok) throw Error();
+}
 export async function readOrders(
   org: string,
   tab: "Orders" | import("../../database/database.types").QCommPlatform = "Orders",
 ) {
   const width = tab === "Orders" ? 7 : 17;
   const c = sheetConfig(org);
-  if (!c) throw new ServiceUnavailableException("Configure a workspace Sheets grant first");
+  if (!c || credentialState(c) === "Expired")
+    throw new ServiceUnavailableException("Configure a workspace Sheets grant first");
   try {
     const auth = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
@@ -35,7 +66,7 @@ export async function readOrders(
         grant_type: "refresh_token",
       }),
     });
-    if (!auth.ok) throw Error();
+    checkResponse(auth);
     const { access_token } = z.object({ access_token: z.string().min(1) }).parse(await auth.json());
     const r = await fetch(
       "https://sheets.googleapis.com/v4/spreadsheets/" +
@@ -52,7 +83,7 @@ export async function readOrders(
         signal: AbortSignal.timeout(12000),
       },
     );
-    if (!r.ok) throw Error();
+    checkResponse(r);
     const { values } = z
       .object({
         values: z
@@ -67,7 +98,8 @@ export async function readOrders(
       })
       .parse(await r.json());
     return Papa.unparse(values.map((row) => [...row, ...Array(width - row.length).fill("")]));
-  } catch {
+  } catch (e) {
+    if (e instanceof RateLimit) throw e;
     throw new ServiceUnavailableException(
       "Check the Sheets grant and " +
         tab +

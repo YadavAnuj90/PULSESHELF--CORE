@@ -28,6 +28,7 @@ export type Line = {
   cost: string;
   days: string;
   sku?: string;
+  revisionId?: string;
 };
 export type FeedRun = {
   id: string;
@@ -37,7 +38,8 @@ export type FeedRun = {
   platform: QCommPlatform;
   source: string;
   payload: {
-    status: "Success" | "Failed" | "Review" | "Mapped";
+    status: "Success" | "Failed" | "Review" | "Mapped" | "Corrected";
+    correction?: { original: string; previous: string; revision: number; reason: string };
     message: string;
     lines: Line[];
     digest?: string;
@@ -168,6 +170,26 @@ export function parseFeed(csv: string) {
     };
   });
 }
+// Match equivalent quantities, preserving multipacks and variant boundaries.
+export function identityTokens(v: string) {
+  return v
+    .normalize("NFKC")
+    .toUpperCase()
+    .replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1")
+    .replace(/(\d)\s*[X×*]\s*(?=\d)/g, "$1 X ")
+    .replace(
+      /(\d+(?:\.\d+)?)\s*(KILOGRAMS?|KG|GRAMS?|GM|G|MILLILIT(?:ER|RE)S?|ML|LIT(?:ER|RE)S?|LTR|L)\b/g,
+      (_, n: string, u: string) => {
+        const scale = u.startsWith("K") || u.startsWith("L") ? 1000 : 1;
+        const value = Number(n) * scale;
+        if (!Number.isSafeInteger(Math.round(value)) || value <= 0) return n + u;
+        return Number(value.toFixed(6)) + (u.startsWith("L") || u.startsWith("M") ? "ML" : "G");
+      },
+    )
+    .split(/[^\p{L}\p{N}.]+/u)
+    .filter(Boolean)
+    .join(" ");
+}
 // Index once per batch. Exact boundaries keep 1 kg distinct from 11 kg.
 export function identityIndex(skus: SkuMaster[], history: FeedRun[]) {
   const mappings = new Map<string, Set<SkuMaster>>(),
@@ -187,13 +209,7 @@ export function identityIndex(skus: SkuMaster[], history: FeedRun[]) {
     if (b && !bindings.has(r.platform + ":" + b.listing))
       bindings.set(r.platform + ":" + b.listing, b);
   }
-  const tokens = (v: string) =>
-    v
-      .toUpperCase()
-      .replace(/(\d)\s+(?=[A-Z])/g, "$1")
-      .split(/[^\p{L}\p{N}.]+/u)
-      .filter(Boolean)
-      .join(" ");
+  const tokens = identityTokens;
   return (l: Line, platform: QCommPlatform) => {
     const id = platform + ":" + l.listing,
       binding = bindings.get(id);
@@ -206,11 +222,12 @@ export function identityIndex(skus: SkuMaster[], history: FeedRun[]) {
     if (binding && binding.sku === s.id) {
       if (
         (binding.ean && l.ean && binding.ean !== l.ean) ||
-        norm(binding.pack) !== norm(l.pack) ||
-        norm(binding.variant) !== norm(l.variant)
+        tokens(binding.pack) !== tokens(l.pack) ||
+        tokens(binding.variant) !== tokens(l.variant)
       )
         return;
     } else if (
+      (l.pack && /\d+ X \d/.test(tokens(s.title)) && !/\d+ X \d/.test(tokens(l.pack))) ||
       [l.pack, l.variant].some(
         (v) => v && (!tokens(v) || !(" " + tokens(s.title) + " ").includes(" " + tokens(v) + " ")),
       )
@@ -227,7 +244,13 @@ export const grant = z.object({
       const u = new URL(x);
       return u.protocol === "https:" && !u.username && !u.password && !u.hash;
     }),
-  token: z.string().min(1),
+  token: z
+    .string()
+    .min(1)
+    .max(16384)
+    .regex(/^[^\r\n]+$/),
+  expiresAt: z.string().datetime({ offset: true }).optional(),
+  provider: z.enum(["Seller API", "Licensed provider", "Partner"]).optional(),
   kind: z.enum(["api", "partner", "supplier", "intelligence"]),
   minutes: z.number().int().min(5).max(1440).optional(),
   owner: z.string().optional(),
@@ -248,13 +271,23 @@ export function grants() {
     throw new BadRequestException("Invalid server feed configuration");
   }
 }
+export function credentialState(g: { expiresAt?: string } | undefined, now = Date.now()) {
+  if (!g) return "Disconnected";
+  if (!g.expiresAt) return "Expiry unknown";
+  const left = Date.parse(g.expiresAt) - now;
+  return !Number.isFinite(left) || left <= 0
+    ? "Expired"
+    : left <= 7 * 86400000
+      ? "Renew soon"
+      : "Active";
+}
 export class RateLimit extends ServiceUnavailableException {
   constructor(public retryAt: number) {
     super("Source rate limit reached. Retry after " + new Date(retryAt).toISOString());
   }
 }
 export async function fetchFeed(
-  g: Pick<z.infer<typeof grant>, "url" | "token">,
+  g: Pick<z.infer<typeof grant>, "url" | "token" | "expiresAt">,
   platform: QCommPlatform,
   cursor?: string,
 ) {
@@ -263,6 +296,10 @@ export async function fetchFeed(
   if (cursor) url.searchParams.set("cursor", cursor);
   for (let i = 0; i < 3; i++) {
     try {
+      check(
+        credentialState(g) !== "Expired",
+        "Feed access expired. Rotate the grant and sync again.",
+      );
       const r = await fetch(url, {
         headers: { Authorization: "Bearer " + g.token, Accept: "application/json, text/csv" },
         redirect: "error",
@@ -376,4 +413,108 @@ export async function pull(g: z.infer<typeof grant>, platform: QCommPlatform, cu
     cursor = next;
   }
   throw new BadRequestException("Too many stock feed pages");
+}
+
+// Correction events supersede only one closed observation. The received file and
+// original PO/stock events remain available for audit. Never depend on DB sort order.
+export const readingKey = (platform: QCommPlatform, line: Line) =>
+  JSON.stringify([key(platform, line), line.observed]);
+
+export function revisions(runs: FeedRun[]) {
+  const index = new Map<string, FeedRun>();
+  for (const r of runs) {
+    const correction = r.payload.correction;
+    if (r.payload.status !== "Corrected" || !correction || r.payload.lines.length !== 1) continue;
+    const k = readingKey(r.platform, r.payload.lines[0]);
+    if ((index.get(k)?.payload.correction?.revision ?? 0) < correction.revision) index.set(k, r);
+  }
+  return index;
+}
+export function effectiveRuns(runs: FeedRun[]) {
+  const changes = revisions(runs);
+  if (!changes.size) return runs;
+  return runs.map((r) => {
+    if (r.payload.status !== "Success") return r;
+    const lines = r.payload.lines.map((l) => {
+      const edit = changes.get(readingKey(r.platform, l));
+      if (
+        !edit ||
+        edit.organizationId !== r.organizationId ||
+        edit.payload.correction?.original !== r.id
+      )
+        return l;
+      return { ...edit.payload.lines[0], revisionId: edit.id };
+    });
+    return { ...r, payload: { ...r.payload, lines } };
+  });
+}
+// Compare only identical observation instants. A newer snapshot cannot validate an older export.
+export function compareSnapshot(platform: QCommPlatform, csv: string, history: FeedRun[]) {
+  const incoming = parseFeed(csv);
+  const stamp = (line: Line) => JSON.stringify([key(platform, line), line.observed]);
+  const expected = new Set(incoming.map(stamp));
+  check(
+    expected.size === incoming.length,
+    "Duplicate listing, PIN, store and timestamp in comparison.",
+  );
+  const index = new Map<string, { line: Line; run: string }>();
+  const newest = new Map<string, string>();
+  for (const run of effectiveRuns(history)) {
+    if (run.platform !== platform || run.payload.status !== "Success") continue;
+    for (const line of run.payload.lines) {
+      const id = stamp(line);
+      const k = key(platform, line);
+      if ((newest.get(k) ?? "") < line.observed) newest.set(k, line.observed);
+      if (expected.has(id) && !index.has(id)) index.set(id, { line, run: run.id });
+    }
+  }
+  const rows = incoming.map((line) => {
+    const entry = index.get(stamp(line));
+    const fields = (
+      ["ean", "pack", "variant", "qty", "status", "price", "mrp", "eta"] as const
+    ).filter(
+      (k) => line[k] != null && line[k] !== "" && !(k === "status" && line.status === "UNKNOWN"),
+    );
+    const different = entry
+      ? fields.filter((k) =>
+          k === "pack" || k === "variant"
+            ? identityTokens(entry.line[k]) !== identityTokens(line[k])
+            : entry.line[k] !== line[k],
+        )
+      : [];
+    const outcome = !entry
+      ? "Missing"
+      : different.length
+        ? "Mismatch"
+        : line.status === "UNKNOWN" && line.price === undefined && line.mrp === undefined
+          ? "Insufficient"
+          : "Matched";
+    return {
+      listing: line.listing,
+      pin: line.pin,
+      store: line.store,
+      observed: line.observed,
+      outcome,
+      different,
+      run: entry?.run,
+      version: entry?.line.revisionId ?? entry?.run,
+      correctable:
+        outcome === "Mismatch" &&
+        !!entry?.line.sku &&
+        (newest.get(key(platform, line)) ?? "") > line.observed &&
+        !line.po &&
+        different.every((k) => ["status", "qty", "eta", "price", "mrp"].includes(k)),
+      changes: different.map((field) => ({
+        field,
+        before: entry?.line[field],
+        after: line[field],
+      })),
+    };
+  });
+  return {
+    platform,
+    rows,
+    matched: rows.filter((r) => r.outcome === "Matched").length,
+    checked: rows.length,
+  };
 }

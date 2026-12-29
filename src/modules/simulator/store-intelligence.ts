@@ -5,7 +5,7 @@ import type {
   PinCodeMonitorRecord,
   QCommPlatform,
 } from "../../database/database.types";
-import { platformSchema, type FeedRun } from "../connectors/marketplace";
+import { effectiveRuns, platformSchema, type FeedRun } from "../connectors/marketplace";
 import { check } from "../tax/finance";
 import { analyse, day, directory, type Reading } from "./pin-intelligence";
 import type { OperationsEvent } from "./operations";
@@ -396,7 +396,7 @@ export function storeReport(
         });
       }
   }
-  for (const run of runs)
+  for (const run of effectiveRuns(runs))
     if (run.payload.status === "Success")
       for (const l of run.payload.lines) {
         if (!l.sku || !l.store) continue;
@@ -407,7 +407,7 @@ export function storeReport(
             at: Date.parse(l.observed),
             qty: l.qty,
             status: l.status,
-            source: run.source + " · " + run.id,
+            source: l.revisionId ? "Seller correction · " + l.revisionId : run.source + " · " + run.id,
             ttl: l.pin ? ttl : day,
           });
       }

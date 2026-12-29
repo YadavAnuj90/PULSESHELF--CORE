@@ -135,6 +135,35 @@ const { NestFactory } = req("@nestjs/core");
           await press("Export all gaps");
           const csv=fs.readFileSync(await (await file).path(),"utf8");
           assert(csv.includes("110002")&&!csv.includes("110001"));
+          await page.getByText("Compare Blinkit seller export").click();
+          await page.getByLabel("Seller export",{exact:true}).setInputFiles({
+            name:"reference.csv", mimeType:"text/csv",
+            buffer: Buffer.from(req("./dist/modules/connectors/marketplace").header+"\nA1,,1kg,Classic,Oats,110001,D1,IN_STOCK,5,20,40,50,"+at+",,,,")
+          });
+          await press("Compare export");
+          await page.getByText(/0 of 1 matched.*1 need review/).waitFor();
+          const prior = new Date(Date.parse(at)-3600000).toISOString();
+          const oldLine = {listing:"A1",sku:"OATS",ean:"",pack:"1kg",variant:"Classic",title:"Oats",
+            store:"D1",pin:"110001",status:"IN_STOCK",qty:5,eta:20,price:4200,mrp:5000,observed:prior,po:"",units:"",cost:"",days:""};
+          for (const observed of [prior,at]) {
+            await db.insertOne("marketplaceRuns",{
+              organizationId:activeOrganization.id,id:require("node:crypto").randomUUID(),platform:"Blinkit",
+              source:"csv",actor:activeOrganization.ownerUserId,createdAt:observed,
+              payload:{status:"Success",message:"Seller upload",lines:[{...oldLine,observed}]},
+            });
+          }
+          await page.getByLabel("Seller export",{exact:true}).setInputFiles({
+            name:"review.csv",mimeType:"text/csv",
+            buffer:Buffer.from(req("./dist/modules/connectors/marketplace").header+"\nA1,,1kg,Classic,Oats,110001,D1,IN_STOCK,5,20,40,50,"+prior+",,,,")
+          });
+          await press("Compare export");
+          await press("Review correction");
+          await page.getByLabel("Evidence and reason").fill("Revised seller statement 003");
+          await press("Confirm historical correction");
+          await page.getByText(/Historical correction recorded/).waitFor();
+          await page.getByText(/1 of 1 matched.*0 need review/).waitFor();
+          assert.equal(await page.getByRole("button",{name:"Review correction"}).count(),0);
+
           await page.setViewportSize({width:390,height:844});
           await page.reload();
           await page.getByText("1 / 1 fresh",{exact:true}).waitFor();
@@ -489,6 +518,8 @@ const { NestFactory } = req("@nestjs/core");
           await page.getByText(/1 priced outage · 30d/).waitFor();
           await press("Forecast");
           await page.getByText("Stockout forecast",{exact:true}).waitFor();
+          await page.getByText("Projected stockouts",{exact:true}).waitFor();
+          await page.getByRole("button",{name:"Export evaluation CSV"}).waitFor();
           await page.getByText("Sales history & promotions").click();
           const daily=["platform,store,sku,date,units,season_pct,promotion_pct"];
           for(let i=1;i<=21;i++)daily.push("Blinkit,DL1,OATS,"+new Date(Date.now()+19800000-i*86400000).toISOString().slice(0,10)+",14,0,0");

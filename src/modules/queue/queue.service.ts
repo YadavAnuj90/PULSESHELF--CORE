@@ -13,9 +13,9 @@ function isTerminalError(err: unknown): boolean {
   }
   return Boolean(
     err &&
-      typeof err === "object" &&
-      "isTerminal" in err &&
-      (err as { isTerminal?: boolean }).isTerminal === true,
+    typeof err === "object" &&
+    "isTerminal" in err &&
+    (err as { isTerminal?: boolean }).isTerminal === true,
   );
 }
 
@@ -54,6 +54,7 @@ export class QueueService implements OnModuleDestroy {
         this.driver = "bullmq";
         this.logger.log("BullMQ + Redis job queue & DLQ initialized.");
       } catch (err) {
+        if (ENV.nodeEnv === "production") throw new Error("Redis queue initialization failed");
         this.logger.warn(
           `Redis unavailable (${(err as Error).message}). Using in-memory async worker.`,
         );
@@ -239,6 +240,51 @@ export class QueueService implements OnModuleDestroy {
     );
   }
 
+  // Only immutable public postal directory results may be shared. Workspace
+  // access is checked in PinController before every lookup, including hits.
+  async postalCache<T>(fingerprint: string, make: () => T): Promise<T> {
+    if (!this.redis || this.redis.status !== "ready") return make();
+    const key = "pulseshelf:directory:v1:" + sha256Hex(fingerprint);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const raw = await Promise.race([
+        this.redis.get(key),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 150);
+        }),
+      ]);
+      if (raw) return JSON.parse(raw) as T;
+    } catch {
+      // Directory is bundled with the application, so a read failure is recoverable.
+    } finally {
+      clearTimeout(timer);
+    }
+    const result = make();
+    const value = JSON.stringify(result);
+    if (value.length <= 50000) void this.redis.set(key, value, "EX", 600).catch(() => {});
+    return result;
+  }
+
+  async queueReady() {
+    if (!this.redis) return this.driver === "memory" && ENV.nodeEnv !== "production";
+    if (this.redis.status !== "ready") return false;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return (
+        (await Promise.race([
+          this.redis.ping(),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), 1000);
+          }),
+        ])) === "PONG"
+      );
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async withDistributedLock<T>(
     key: string,
     ttlMs: number,
@@ -246,25 +292,20 @@ export class QueueService implements OnModuleDestroy {
   ): Promise<{ acquired: boolean; result?: T }> {
     const lockKey = `pulseshelf:lock:${key}`;
     if (this.redis) {
-      const token = randomToken(8);
+      const token = randomToken(16);
+      if (!(await this.queueReady())) throw new Error("Distributed scheduler lock unavailable");
+      const res = await this.redis.set(lockKey, token, "PX", ttlMs, "NX");
+      if (res !== "OK") return { acquired: false };
+      // A processor exception must propagate. Re-running as a local operation can double-charge.
       try {
-        const res = await this.redis.set(lockKey, token, "PX", ttlMs, "NX");
-        if (res !== "OK") return { acquired: false };
-        try {
-          const result = await fn();
-          return { acquired: true, result };
-        } finally {
-          const script =
-            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
-          await this.redis.eval(script, 1, lockKey, token).catch(() => {});
-        }
-      } catch (err) {
-        this.logger.warn(
-          `Redis lock unavailable for "${key}" (${(err as Error).message}); falling back to local lock.`,
-        );
+        return { acquired: true, result: await fn() };
+      } finally {
+        const release =
+          'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+        await this.redis.eval(release, 1, lockKey, token).catch(() => {});
       }
     }
-
+    if (ENV.nodeEnv === "production") throw new Error("Distributed scheduler lock unavailable");
     if (this.localLocks.has(lockKey)) return { acquired: false };
     this.localLocks.add(lockKey);
     try {

@@ -6,6 +6,8 @@ async function test() {
     const child = spawn(
       process.execPath,
       [
+        // The MongoDB driver dynamically imports the Node OS adapter inside Jest's VM.
+        "--experimental-vm-modules",
         require.resolve("jest/bin/jest"),
         "--runInBand",
         "availability-forecast.spec","collection.spec","marketplace.spec","price-intelligence.spec","weekly-report.spec","ad-optimization.spec","digital-shelf.spec","growth-intelligence.spec","operations.spec","financial-core","assurance.spec","plan13-ai-intelligence",

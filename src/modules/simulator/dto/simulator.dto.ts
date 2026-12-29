@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const SimulateAllocationSchema = z.object({
-  stockBySku: z.record(z.coerce.number().int().min(0)).default({}),
+  stockBySku: z.record(z.string(), z.coerce.number().int().min(0)).default({}),
   enforceShelfLifeGate: z.boolean().default(true),
   dispatchDate: z.string().trim().optional(),
 });

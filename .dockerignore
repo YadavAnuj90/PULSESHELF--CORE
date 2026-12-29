@@ -8,3 +8,6 @@ storage
 data
 *.log
 test
+backups
+*.pem
+*.key

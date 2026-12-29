@@ -115,6 +115,9 @@ export interface BootConfigInput {
   legacyJwtSecret?: string;
   redisUrl?: string;
   corsOrigins: string[];
+  platformCorsOrigins?: string[];
+  cookieSecure?: boolean;
+  queueDriver?: string;
   dbDriver: string;
   mongodbUri: string;
   storageDriver: string;
@@ -184,6 +187,17 @@ export function validateProductionBootConfig(
     );
   }
 
+  if (cfg.cookieSecure === false)
+    throw new Error("FATAL: COOKIE_SECURE must be true in production.");
+  if (cfg.queueDriver === "memory")
+    throw new Error("FATAL: QUEUE_DRIVER must use Redis in production.");
+  try {
+    const redis = new URL(cfg.redisUrl);
+    if (!["redis:", "rediss:"].includes(redis.protocol) || !redis.hostname) throw Error();
+  } catch {
+    throw new Error("FATAL: REDIS_URL must be a valid Redis address.");
+  }
+
   if (cfg.legacyJwtSecret && cfg.legacyJwtSecret.trim()) {
     warnings.push(
       "LEGACY_JWT_SECRET is still set for dual-read decryption; remove it after confirming secret-separation migration.",
@@ -196,19 +210,18 @@ export function validateProductionBootConfig(
       "FATAL: CORS_ORIGINS must list explicit origin(s) when NODE_ENV=production."
     );
   }
-  for (const origin of cfg.corsOrigins) {
-    if (origin === "*") {
-      throw new Error(
-        "FATAL: Wildcard '*' CORS_ORIGINS is forbidden with credentials in production."
-      );
+  for (const origin of [...cfg.corsOrigins, ...(cfg.platformCorsOrigins ?? [])]) {
+    let valid = false;
+    try {
+      const url = new URL(origin);
+      const local = /(^|\.)localhost$|^127\.|^\[::1\]$|^0\.0\.0\.0$/i.test(url.hostname);
+      valid = url.origin === origin && !origin.includes("*") &&
+        (local ? allowLocalhostCors && ["http:", "https:"].includes(url.protocol) : url.protocol === "https:");
+    } catch {
+      // Do not log invalid origin values. They may include credentials.
     }
-    if (
-      !allowLocalhostCors &&
-      (/^http:\/\//i.test(origin) || /localhost|127\.0\.0\.1/i.test(origin))
-    ) {
-      throw new Error(
-        `FATAL: Production CORS_ORIGINS must use HTTPS and non-localhost origins (got '${origin}').`
-      );
+    if (!valid) {
+      throw new Error("FATAL: CORS_ORIGINS and PLATFORM_CORS_ORIGINS require explicit HTTPS origins. Wildcard and insecure origins are forbidden.");
     }
   }
 
@@ -238,8 +251,7 @@ export function validateProductionBootConfig(
   }
 
   if (
-    (cfg.authRateLimitMax !== undefined && cfg.authRateLimitMax <= 0) ||
-    (cfg.globalRateLimitMax !== undefined && cfg.globalRateLimitMax <= 0)
+    [cfg.authRateLimitMax, cfg.globalRateLimitMax].some(v => v !== undefined && (!Number.isSafeInteger(v) || v <= 0))
   ) {
     throw new Error(
       "FATAL: Rate limit thresholds must remain positive in production."

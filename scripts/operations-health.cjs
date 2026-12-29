@@ -44,6 +44,17 @@ async function check() {
   const result = {
     requests: after.requests - before.requests,
     errors,
+    groups: Object.fromEntries(
+      Object.entries(after.groups || {}).map(([area, g]) => [
+        area,
+        {
+          requests: g.requests - (before.groups?.[area]?.requests ?? 0),
+          errors: g.errors - (before.groups?.[area]?.errors ?? 0),
+          throttled: g.throttled - (before.groups?.[area]?.throttled ?? 0),
+          rollingP95Ms: g.p95Ms,
+        },
+      ]),
+    ),
     rollingP95Ms: after.p95Ms,
     limit,
     ok: !errors && after.p95Ms <= limit,

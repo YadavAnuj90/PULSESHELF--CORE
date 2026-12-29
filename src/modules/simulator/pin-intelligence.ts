@@ -1,3 +1,4 @@
+import { demandIndex } from "./availability-forecast";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PinCodeMonitorRecord as Monitor, QCommPlatform } from "../../database/database.types";
@@ -6,7 +7,7 @@ import type { OperationsEvent } from "./operations";
 import { check } from "../tax/finance";
 import Papa from "papaparse";
 import { z } from "zod";
-import { platformSchema } from "../connectors/marketplace";
+import { platformSchema, effectiveRuns } from "../connectors/marketplace";
 
 type Place = [string, string, string, number | null, number | null, string[]];
 let index: Record<string, Place>;
@@ -133,7 +134,13 @@ export function summary(rows: { status: string }[]) {
     availability: known.length ? Math.round((ready * 1000) / known.length) / 10 : null,
   };
 }
-export function analyse(readings: Reading[], rate: number | undefined, now: number, days: number) {
+export function analyse(
+  readings: Reading[],
+  rate: number | undefined,
+  now: number,
+  days: number,
+  demand?: (at: number) => ReturnType<ReturnType<typeof demandIndex>["historical"]>,
+) {
   const sorted = readings.filter((r) => r.at <= now).sort((a, b) => a.at - b.at);
   const timeline: Reading[] = [];
   for (const item of sorted) {
@@ -166,7 +173,15 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
     restocked = 0,
     recoveryTime = 0,
     latestRestock: number | undefined;
-  const intervals: { start: number; end: number; dailyPaisa: number }[] = [];
+  const intervals: {
+    start: number;
+    end: number;
+    dailyPaisa: number;
+    radiusPaisa?: number;
+    basis?: string;
+    factor?: number;
+    samples?: number;
+  }[] = [];
   let lost = 0,
     priced = 0;
   for (let i = 0; i < timeline.length; i++) {
@@ -185,16 +200,38 @@ export function analyse(readings: Reading[], rate: number | undefined, now: numb
         if (r.at >= start) episodes++;
       }
       oos += duration;
-      if (rate && r.price) {
-        const dailyPaisa = Math.round(rate * r.price);
-        if (duration > 0)
-          intervals.push({
-            start: Math.max(start, r.at),
-            end: Math.max(start, r.at) + duration,
-            dailyPaisa,
-          });
-        lost += (dailyPaisa * duration) / day;
-        priced += duration;
+      if (r.price && duration > 0) {
+        let t = Math.max(start, r.at);
+        const end = t + duration;
+        while (t < end) {
+          const until = demand
+            ? Math.min(end, (Math.floor((t + 19800000) / day) + 1) * day - 19800000)
+            : end;
+          const projection = demand?.(t);
+          const baseline = projection?.rate ?? rate;
+          if (baseline && baseline > 0) {
+            const dailyPaisa = Math.round(baseline * r.price);
+            intervals.push({
+              start: t,
+              end: until,
+              dailyPaisa,
+              ...(projection
+                ? {
+                    basis: projection.basis,
+                    factor: projection.factor,
+                    samples: projection.samples,
+                    radiusPaisa:
+                      projection.spread === null
+                        ? undefined
+                        : Math.round(projection.spread * r.price),
+                  }
+                : {}),
+            });
+            lost += (dailyPaisa * (until - t)) / day;
+            priced += until - t;
+          }
+          t = until;
+        }
       }
     } else {
       if (available(r.status) && began !== undefined && r.at >= start) {
@@ -291,20 +328,38 @@ export function intelligence(
         ttl,
       });
   }
+  const effective = effectiveRuns(runs);
+  const replaced = new Set<string>();
+  const eventKey = (source: string, at: string, s: Series) =>
+    JSON.stringify([source, at, s.platform, s.pin, s.store, s.sku]);
+  if (effective !== runs)
+    for (const run of effective)
+      for (const l of run.payload.lines) {
+        if (l.revisionId && l.pin && l.sku)
+          replaced.add(
+            eventKey(
+              run.source + " · " + run.id,
+              l.observed,
+              group(l.pin, run.platform, l.sku, l.store),
+            ),
+          );
+      }
   for (const e of events) {
     const p = e.payload;
-    if (p.kind === "stock")
-      byId
-        .get(p.monitor)
-        ?.readings.push({
-          at: Date.parse(p.at),
-          status: p.status,
-          qty: p.qty,
-          source: p.source,
-          ttl,
-        });
+    if (
+      p.kind === "stock" &&
+      byId.has(p.monitor) &&
+      !replaced.has(eventKey(p.source, p.at, byId.get(p.monitor)!))
+    )
+      byId.get(p.monitor)?.readings.push({
+        at: Date.parse(p.at),
+        status: p.status,
+        qty: p.qty,
+        source: p.source,
+        ttl,
+      });
   }
-  for (const run of runs) {
+  for (const run of effective) {
     if (run.payload.status !== "Success") continue;
     for (const l of run.payload.lines) {
       if (!l.pin || !l.sku) continue;
@@ -314,11 +369,12 @@ export function intelligence(
         status: l.status,
         qty: l.qty,
         price: finance ? l.price : undefined,
-        source: run.source + " · " + run.id,
+        source: l.revisionId ? "Seller correction · " + l.revisionId : run.source + " · " + run.id,
         ttl: s.monitor ? ttl : day,
       });
     }
   }
+  const demand = finance ? demandIndex(events, now) : null;
   const rows = [...series.values()]
     .map((s) => {
       const { pin, platform, sku, store, monitor: m } = s;
@@ -329,6 +385,9 @@ export function intelligence(
         m?.dailyRunRate,
         now,
         days,
+        demand && store
+          ? (t) => demand.historical(platform, store, sku, t, m?.dailyRunRate)
+          : undefined,
       );
       const priority =
         (

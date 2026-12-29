@@ -27,15 +27,20 @@ import type { User, QCommPlatform } from "../../database/database.types";
 import { check } from "../tax/finance";
 import { capacity, meter } from "../billing/policy";
 import { event, intake, orderHeader, observation } from "../simulator/operations";
-import { sheetConfig, readOrders } from "./order-sheet";
+import { authorizedSheet, readOrders } from "./order-sheet";
 import {
   type FeedRun,
   type Line,
   header,
   grants,
+  credentialState,
+  identityTokens,
   platforms,
   platformSchema,
   parseFeed,
+  compareSnapshot,
+  revisions,
+  readingKey,
   identityIndex,
   key,
   pull,
@@ -111,7 +116,7 @@ export class MarketplaceController {
     summary: "Availability, SKU review and source health across quick-commerce feeds",
   })
   async read(@CurrentUser() u: User) {
-    const { organizationId, canWrite } = await this.context(u);
+    const { organizationId, canWrite, org } = await this.context(u);
     const history = await this.history(organizationId);
     const skus = await this.db.findMany("skus", { organizationId });
     const match = identityIndex(skus, history);
@@ -160,11 +165,21 @@ export class MarketplaceController {
       header,
       rows,
       review,
-      sheets: !!sheetConfig(organizationId),
+      sheets: !!authorizedSheet(org),
       skus: skus.map((s) => ({ id: s.id, sku: s.internalSku, title: s.title })),
       sources: platforms.map((platform) => {
-        const g = byPlatform[platform],
-          runs = history.filter((r) => r.platform === platform && r.payload.status !== "Mapped");
+        const source = byPlatform[platform],
+          g =
+            (!source?.owner || source.owner === org.ownerUserId) &&
+            credentialState(source) !== "Expired"
+              ? source
+              : undefined,
+          runs = history.filter(
+            (r) =>
+              r.platform === platform &&
+              r.payload.status !== "Mapped" &&
+              r.payload.status !== "Corrected",
+          );
         const feed = runs.find((r) => r.source === g?.kind);
         const schedule = state(platform)?.sources.stock?.schedule;
         const current = rows.filter((l) => l.platform === platform);
@@ -242,6 +257,96 @@ export class MarketplaceController {
     const { org } = await this.context(u);
     return this.collection.read(u, org);
   }
+  @Post("collection/compare")
+  @ApiOperation({
+    summary:
+      "Compare an authorized stock and pricing export with recorded imports without applying changes",
+  })
+  @Roles("founder", "ca")
+  async compare(@CurrentUser() u: User, @Body() raw: unknown) {
+    const { organizationId } = await this.context(u, true);
+    const data = z
+      .object({ platform: platformSchema, csv: z.string().min(1).max(1500000) })
+      .strict()
+      .safeParse(raw);
+    check(data.success, "Choose a marketplace and a feed CSV.");
+    return compareSnapshot(data.data.platform, data.data.csv, await this.history(organizationId));
+  }
+  @Post("collection/correct")
+  @Roles("founder", "ca")
+  @ApiOperation({ summary: "Append a reviewed correction to a historical seller observation" })
+  async correct(@CurrentUser() u: User, @Body() raw: unknown) {
+    const input = z
+      .object({
+        platform: platformSchema,
+        csv: z.string().max(1500000),
+        row: z.number().int().min(0).max(499),
+        version: z.string().uuid(),
+        reason: z.string().trim().min(8).max(240),
+      })
+      .strict()
+      .safeParse(raw);
+    check(input.success, "Choose a reviewed row and provide the correction evidence.");
+    const { platform, csv, row, version, reason } = input.data;
+    const db = this.db;
+    const { organizationId } = await this.context(u, true);
+    if (db.driverInfo.activeDriver === "mongodb" && !db.driverInfo.transactionsEnabled)
+      throw new ServiceUnavailableException("Corrections require replica-set transactions.");
+    return db.runTransaction(async () => {
+      await db.lockFinance(organizationId);
+      const { org } = await this.context(u, true);
+      const policy = org.accessRules?.find((r) => r.userId === u.id);
+      if (policy && !policy.approve) throw new ForbiddenException("Reviewer access required.");
+      const history = await this.history(organizationId);
+      const finding = compareSnapshot(platform, csv, history).rows[row];
+      check(
+        finding?.correctable && finding.version === version && finding.run,
+        "Compare again. Only unchanged historical inventory and price differences can be corrected.",
+      );
+      const incoming = parseFeed(csv)[row];
+      const stamp = readingKey(platform, incoming);
+      const prior = revisions(history).get(stamp);
+      const original = history.find((r) => r.id === finding.run)!;
+      const base =
+        prior?.payload.lines[0] ??
+        original.payload.lines.find((l) => readingKey(platform, l) === stamp)!;
+      const updated = { ...base };
+      for (const field of finding.different) Object.assign(updated, { [field]: incoming[field] });
+      check(!updated.mrp || !updated.price || updated.price <= updated.mrp, "Price exceeds MRP.");
+      check(
+        updated.qty === undefined ||
+          (["OOS", "IN_STOCK", "LOW_STOCK"].includes(updated.status) &&
+            (updated.qty === 0) === (updated.status === "OOS")),
+        "Supply the corrected stock quantity and status together.",
+      );
+      const id = randomUUID(),
+        revision = (prior?.payload.correction?.revision ?? 0) + 1;
+      await db.insertOne("marketplaceRuns", {
+        id,
+        organizationId,
+        platform,
+        actor: u.id,
+        source: "Seller correction",
+        createdAt: new Date().toISOString(),
+        payload: {
+          status: "Corrected",
+          lines: [updated],
+          digest: sha256Hex(csv),
+          correction: { original: original.id, previous: version, revision, reason },
+          message:
+            "Correction " +
+            revision +
+            " for " +
+            incoming.listing +
+            " · " +
+            finding.different.join(", ") +
+            " · " +
+            reason,
+        },
+      });
+      return { id, revision, original: original.id };
+    });
+  }
   @Post("collection")
   @ApiOperation({ summary: "Collect a marketplace feed or update its schedule and coverage rules" })
   @ApiZodBody(controls, {
@@ -258,7 +363,8 @@ export class MarketplaceController {
       return this.collection.run(u, a.platform, a.stream, this.stock, false, true);
     return this.collection.update(u, a);
   }
-  private stock = (u: User, platform: QCommPlatform) => this.ingest(u, { kind: "pull", platform });
+  private stock = (u: User, platform: QCommPlatform, sheet = false) =>
+    this.ingest(u, { kind: sheet ? "sheet" : "pull", platform });
   @Post()
   @Roles("founder", "ca")
   @ApiOperation({
@@ -275,9 +381,10 @@ export class MarketplaceController {
   }
   private async ingest(u: User, a: z.infer<typeof command>) {
     const platform = a.platform;
-    const { organizationId } = await this.context(u, true);
+    const { organizationId, org } = await this.context(u, true);
     const db = this.db;
     const g = grants()[organizationId]?.[platform];
+    const sheet = a.kind === "sheet" ? authorizedSheet(org) : undefined;
     const source =
       a.kind === "pull"
         ? g?.kind || "api"
@@ -294,7 +401,11 @@ export class MarketplaceController {
     });
     const runs = await this.history(organizationId);
     const prev = runs.find((r) => r.source === source && r.platform === platform);
-    if (a.kind === "pull" && prev?.payload.retryAt && prev.payload.retryAt > Date.now())
+    if (
+      (a.kind === "pull" || a.kind === "sheet") &&
+      prev?.payload.retryAt &&
+      prev.payload.retryAt > Date.now()
+    )
       throw new RateLimit(prev.payload.retryAt);
     const sourceKey = g && a.kind === "pull" ? sha256Hex(g.url) : undefined;
     const checkpoint = (rs: FeedRun[]) =>
@@ -309,12 +420,19 @@ export class MarketplaceController {
       cursor: string | undefined;
     try {
       if (a.kind === "pull") {
-        check(g, "No authorized feed configured for this platform");
+        check(
+          g && (!g.owner || g.owner === org.ownerUserId) && credentialState(g) !== "Expired",
+          "No authorized feed configured for this platform",
+        );
         await meter(db, organizationId, "automations");
         const page = await pull(g, platform, checkpoint(runs));
         csv = page.csv;
         cursor = page.cursor;
       } else if (a.kind === "sheet") {
+        check(
+          sheet && (!sheet.platforms || sheet.platforms.includes(platform)),
+          "No authorized spreadsheet for this owner",
+        );
         await meter(db, organizationId, "automations");
         csv = await readOrders(organizationId, platform);
       } else if (a.kind === "csv") csv = a.csv;
@@ -325,7 +443,28 @@ export class MarketplaceController {
           throw new ServiceUnavailableException(
             "Feed imports require MongoDB replica-set transactions.",
           );
-        await this.context(u, true);
+        const currentOrg = (await this.context(u, true)).org;
+        if (a.kind === "pull") {
+          const active = grants()[organizationId]?.[platform];
+          check(
+            active &&
+              active.url === g?.url &&
+              active.token === g.token &&
+              credentialState(active) !== "Expired" &&
+              (!active.owner || active.owner === currentOrg.ownerUserId),
+            "Source access changed. Retry the sync.",
+          );
+        }
+        if (a.kind === "sheet") {
+          const active = authorizedSheet(currentOrg);
+          check(
+            active &&
+              (!active.owner || active.owner === currentOrg.ownerUserId) &&
+              JSON.stringify(active) === JSON.stringify(sheet) &&
+              credentialState(active) !== "Expired",
+            "Spreadsheet access changed. Retry the sync.",
+          );
+        }
         const journal = await this.history(organizationId);
         if (a.kind === "pull")
           check(
@@ -432,7 +571,10 @@ export class MarketplaceController {
           if (old && old.observed === l.observed) {
             check(
               ["status", "qty", "price", "mrp", "eta", "sku", "pack", "variant", "ean"].every(
-                (f) => old[f as keyof Line] === l[f as keyof Line],
+                (f) =>
+                  f === "pack" || f === "variant"
+                    ? identityTokens(old[f]) === identityTokens(l[f])
+                    : old[f as keyof Line] === l[f as keyof Line],
               ),
               "Conflicting snapshot at the same time",
             );

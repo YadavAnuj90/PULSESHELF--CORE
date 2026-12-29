@@ -108,3 +108,13 @@ describe("PulseShelf Deep Milestone 12 — Production Security Boot Guard", () =
     expect(res.ok).toBe(true);
   });
 });
+
+it("rejects malformed production limits, insecure admin origins and unsafe queue or cookie settings",()=>{
+  for(const cfg of [
+    {platformCorsOrigins:["http://admin.example.com"]},
+    {platformCorsOrigins:["https://user:example@admin.example.com"]},
+    {corsOrigins:["https://app.example.com/path"]},
+    {authRateLimitMax:NaN},{globalRateLimitMax:1.5},{queueDriver:"memory"},
+    {cookieSecure:false},{redisUrl:"https://example.invalid"},
+  ]) expect(()=>validateProductionBootConfig({...VALID_PROD_CFG,...cfg})).toThrow(/FATAL/);
+});

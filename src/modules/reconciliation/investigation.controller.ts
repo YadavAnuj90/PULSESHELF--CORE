@@ -62,7 +62,7 @@ const DraftInvestigationSchema = z.object({
 const ActionInvestigationSchema = z.object({
   revision: z.number().int().nonnegative(),
   command: action,
-  fingerprints: z.record(z.string()).optional(),
+  fingerprints: z.record(z.string(), z.string()).optional(),
 });
 
 const upload = FileInterceptor("file", { limits: { fileSize: 1024 * 1024 } });

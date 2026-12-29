@@ -1,5 +1,6 @@
 import {
   coverage,
+  coverageScopes,
   defaults,
   parseTargets,
   type CollectionState,
@@ -88,6 +89,34 @@ it("tracks missing keyword locations across all five markets, excluding inactive
     createdAt: at,
     updatedAt: at,
   };
+  const scoped = coverageScopes({
+    states: [
+      {
+        id: "one",
+        organizationId: "demo",
+        platform: "Blinkit",
+        payload: {
+          revision: 1,
+          sources: {},
+          history: [],
+          rules: {
+            ...defaults,
+            csv: defaults.csv + "\nprice,TEA,Delhi,110001,",
+          },
+        },
+      },
+    ],
+    watchlist: [
+      { ...w, targetPlatforms: ["Zepto"] },
+      { ...w, active: false },
+    ],
+  });
+  expect(scoped.find((s) => s.market === "Blinkit")?.detailed).toEqual(["price"]);
+  expect(scoped.find((s) => s.market === "Zepto")?.detailed).toEqual(["rank"]);
+  expect(scoped.find((s) => s.market === "Minutes")?.detailed).toEqual([]);
+  expect(coverageScopes({ states: [], watchlist: [w] }, "BigBasket")).toEqual([
+    { market: "BigBasket", detailed: ["rank"] },
+  ]);
   const results = coverage(
     {
       states: [],

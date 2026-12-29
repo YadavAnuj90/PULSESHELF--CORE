@@ -187,6 +187,24 @@ describe("PLAN 47 — Stockout Prevention & Alert Automation", () => {
       recommend: 50,
       orderBy: now - 2.5 * day,
     });
+    expect(f.month).toBe(440);
+    expect(f.checkpoints.map((r) => r.out)).toEqual([false, true, true, true, true]);
+    expect(f.backtest.days).toBe(21);
+    expect(f.backtest.trials).toHaveLength(21);
+    expect(f.backtest.trials[0].spread).toBeNull();
+    expect(f.backtest.scored).toBe(11);
+    expect(f.backtest.dailyRange![1]).toBeGreaterThanOrEqual(60);
+    expect(index.historical("Zepto","A","SKU",now)).toMatchObject({rate:60,samples:28,basis:"Weekday history"});
+    expect(index.historical("Zepto","A","SKU",now-27*day)).toBeNull();
+    expect(f.backtest.last).toMatchObject({ date: "2026-05-01", expected: 10, actual: 10 });
+    expect(f.uncertainty!.week[0]).toBeLessThanOrEqual(130);
+    expect(f.uncertainty!.week[1]).toBeGreaterThanOrEqual(130);
+    expect(index.forecast({ ...point, qty: null }).checkpoints.every((r) => r.out === null)).toBe(
+      true,
+    );
+    expect(
+      index.forecast({ ...point, store: "B", rate: 5 }).checkpoints.every((r) => r.out === null),
+    ).toBe(true);
     expect(f.dailyPlan[0]).toMatchObject({ units: 60, weekend: true });
     expect(index.forecast({ ...point, store: "B", rate: 0 })).toMatchObject({
       empty: null,

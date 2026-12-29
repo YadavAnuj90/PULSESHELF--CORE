@@ -97,6 +97,45 @@ describe("Automated marketplace collection", () => {
     delete process.env.MARKETPLACE_GROWTH_FEEDS_JSON;
     delete process.env.MARKETPLACE_FEEDS_JSON;
   });
+  it("blocks expired credentials before network access and exposes only renewal metadata", async () => {
+    const prev = process.env.MARKETPLACE_GROWTH_FEEDS_JSON;
+    const spy = jest.spyOn(global, "fetch").mockRejectedValue(new Error("Unexpected request"));
+    try {
+      const config = {
+        url: "https://seller.invalid/secret",
+        token: "never-expose",
+        provider: "Licensed provider",
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+      };
+      process.env.MARKETPLACE_GROWTH_FEEDS_JSON = JSON.stringify({
+        [org]: { Blinkit: { shelf: config } },
+      });
+      const report = await read(),
+        market = report.markets.find((m: any) => m.platform === "Blinkit");
+      expect(market.sources.find((s: any) => s.stream === "shelf")).toMatchObject({
+        credential: "Expired",
+        connected: false,
+        nextAt: null,
+      });
+      expect(market.quality.issues.some((i: any) => i.key === "access-shelf")).toBe(true);
+      expect(JSON.stringify(report)).not.toMatch(/never-expose|seller\.invalid/);
+      await post({ action: "sync", stream: "shelf" }).expect(400);
+      expect(spy).not.toHaveBeenCalled();
+      config.expiresAt = new Date(Date.now() + 86400000).toISOString();
+      process.env.MARKETPLACE_GROWTH_FEEDS_JSON = JSON.stringify({
+        [org]: { Blinkit: { shelf: config } },
+      });
+      expect(
+        (await read()).markets
+          .find((m: any) => m.platform === "Blinkit")
+          .sources.find((s: any) => s.stream === "shelf"),
+      ).toMatchObject({ credential: "Renew soon", connected: true });
+    } finally {
+      spy.mockRestore();
+      if (prev === undefined) delete process.env.MARKETPLACE_GROWTH_FEEDS_JSON;
+      else process.env.MARKETPLACE_GROWTH_FEEDS_JSON = prev;
+    }
+  });
   it("validates dimensions and duplicate targets, prevents lost updates and leaves unconfigured coverage unscored", async () => {
     const m = await get();
     expect(m.byKind.every((k: { meets: boolean | null }) => k.meets === null)).toBe(true);

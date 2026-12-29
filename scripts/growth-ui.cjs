@@ -289,7 +289,10 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
     await root.getByRole("button",{name:label,exact:true}).click();
     await page.getByRole("option",{name:value}).first().click();
   };
-  await Promise.all([page.waitForResponse(r=>r.url().includes("/growth/command?platform=Blinkit")&&r.ok()),pickDesk("Marketplace","Blinkit")]);
+  await Promise.all([page.waitForResponse(r=>{
+    const url = new URL(r.url());
+    return url.pathname.endsWith("/growth/command") && url.searchParams.get("platform")==="Blinkit" && url.searchParams.get("view")==="overview" && r.ok();
+  }),pickDesk("Marketplace","Blinkit")]);
   await page.getByText("Save current view",{exact:true}).click();
   await page.getByLabel("View name").fill("My Blinkit");
   await button("Save view").click();
@@ -354,6 +357,10 @@ module.exports = async function checkGrowth({ page, base, post, founder, passwor
   await button("Finance overview").click();
   await button("Back to growth overview").click();
   await wait("Brand health");
+  await wait("Growth opportunities");
+  await page.getByLabel("Ask about growth").fill("Which keywords lost search rank?");
+  await button("Ask about growth").click();
+  await page.getByRole("button",{name:/^Search .*\d+$/,pressed:true}).waitFor();
   await go("/financial-overview");
   await wait("Upload file");
   for (const role of ["ca", "ops", "agency_buyer"]) {

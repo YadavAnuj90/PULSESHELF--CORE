@@ -496,7 +496,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       const doc = (await BillingSequenceModel.findOneAndUpdate(
         { id: key },
         { $inc: { seq: 1 }, $set: { updatedAt: now } },
-        { upsert: true, new: true, session },
+        { upsert: true, returnDocument: "after", session },
       ).lean()) as { seq: number } | null;
       return doc?.seq ?? 1;
     }
@@ -581,6 +581,50 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.jsonMutex;
     if (capturedErr !== undefined) throw capturedErr;
     return output;
+  }
+
+  // Coverage needs only the newest verified timestamp for each monitored dimension.
+  // Group inside Mongo to avoid transferring an entire observation history on every refresh.
+  async coverageEvidence(organizationId:string, now:number,scopes?: { market:string; detailed:string[] }[]) {
+    const f={organizationId};
+    if(!this.mongoConnected){
+      return {ranks:await this.findMany("growthRankObservations",f),prices:await this.findMany("growthPriceObservations",f),ads:await this.findMany("growthAdRecords",f)};
+    }
+    const latest = async (collection:"growthRankObservations"|"growthPriceObservations"|"growthAdRecords")=>{
+      const ad=collection==="growthAdRecords", rank=collection==="growthRankObservations";
+      const time=ad?"date":"observedAt";
+      const keys=["platform","city",...(ad?[]:["pinCode"]),rank?"keyword":"skuCode"];
+      const group=Object.fromEntries(keys.map(k=>[k,"$"+k]));
+      const projection=Object.fromEntries(keys.map(k=>[k,"$_id."+k]));
+      const session = this.txSession.getStore();
+      const kind = ad ? "ads" : rank ? "rank" : "price";
+      const filter = {
+        ...f,
+        [time]: { $lte: ad ? new Date(now + 19800000).toISOString().slice(0,10) : new Date(now).toISOString() },
+        [ad ? "sourceKind" : "provider"]: { $ne: ad ? "DEMO_SANDBOX_SEED" : "NICHE_SANDBOX_DEMO" },
+      };
+      const detailed = scopes?.filter(s => s.detailed.includes(kind)).map(s => s.market);
+      const rows = [];
+      for (const scope of scopes ?? []) {
+        if (scope.detailed.includes(kind)) continue;
+        const latestQuery = MODEL_MAP[collection].aggregate([
+          { $match: { ...filter, platform: scope.market } },
+          { $sort: { [time]: -1 } }, { $limit: 1 },
+          { $project: { _id: 0, ...Object.fromEntries(keys.map(k => [k,1])), [time]: 1 } },
+        ]);
+        if (session) latestQuery.session(session);
+        rows.push(...await latestQuery.exec());
+      }
+      if (detailed?.length === 0) return rows;
+      const query = MODEL_MAP[collection].aggregate([
+        { $match: { ...filter, ...(detailed ? { platform: { $in: detailed } } : {}) } },
+        { $group: { _id: group, [time]: { $max: "$"+time } } },
+        { $project: { _id: 0, ...projection, [time]: 1 } },
+      ]);
+      if (session) query.session(session);
+      return rows.concat(await query.exec());
+    };
+    return {ranks:await latest("growthRankObservations"),prices:await latest("growthPriceObservations"),ads:await latest("growthAdRecords")};
   }
 
   async findMany<K extends CollectionKey>(
@@ -711,7 +755,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         .findOneAndUpdate(
           filter,
           { $set: doc },
-          { upsert: true, new: true, session, projection: { _id: 0 } },
+          { upsert: true, returnDocument: "after", session, projection: { _id: 0 } },
         )
         .lean()) as Record<string, unknown> | null;
       return (stripMongoInternal<DatabaseSchema[K][number]>(saved) ??
@@ -744,7 +788,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     if (this.mongoConnected) {
       const session = this.txSession.getStore() ?? undefined;
       const updated = (await MODEL_MAP[collection]
-        .findOneAndUpdate(filter, { $set: patch }, { new: true, session, projection: { _id: 0 } })
+        .findOneAndUpdate(filter, { $set: patch }, { returnDocument: "after", session, projection: { _id: 0 } })
         .lean()) as Record<string, unknown> | null;
       return stripMongoInternal<DatabaseSchema[K][number]>(updated);
     }
@@ -864,28 +908,27 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
 
   async clearSandboxForOrg(organizationId: string): Promise<void> {
     await this.runTransaction(async () => {
-      await Promise.all([
-        this.deleteMany("skus", { organizationId, id: { $regex: /^sku_seed_/ } }),
-        this.deleteMany("rateCards", { organizationId, id: { $regex: /^rc_seed_/ } }),
-        this.deleteMany("unmappedItems", {
+      // The MongoDB driver requires operations in one transaction to run sequentially.
+      await this.deleteMany("skus", { organizationId, id: { $regex: /^sku_seed_/ } });
+      await this.deleteMany("rateCards", { organizationId, id: { $regex: /^rc_seed_/ } });
+      await this.deleteMany("unmappedItems", {
           organizationId,
           seenInBatchId: { $regex: /^bch_seed_/ },
-        }),
-        this.deleteMany("reconciliations", {
+        });
+      await this.deleteMany("reconciliations", {
           organizationId,
           batchId: { $regex: /^bch_seed_/ },
-        }),
-        this.deleteMany("poRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("grnRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("debitNotes", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("creditNotes", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("payoutRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("bankSettlements", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("sorSnapshots", { organizationId, batchId: { $regex: /^bch_seed_/ } }),
-        this.deleteMany("inventoryBatches", { organizationId, id: { $regex: /^lot_seed_/ } }),
-        this.deleteMany("darkStoreStocks", { organizationId, id: { $regex: /^ds_seed_/ } }),
-        this.deleteMany("statutoryFilings", { organizationId, id: { $regex: /^tax_seed_/ } }),
-      ]);
+        });
+      await this.deleteMany("poRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("grnRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("debitNotes", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("creditNotes", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("payoutRecords", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("bankSettlements", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("sorSnapshots", { organizationId, batchId: { $regex: /^bch_seed_/ } });
+      await this.deleteMany("inventoryBatches", { organizationId, id: { $regex: /^lot_seed_/ } });
+      await this.deleteMany("darkStoreStocks", { organizationId, id: { $regex: /^ds_seed_/ } });
+      await this.deleteMany("statutoryFilings", { organizationId, id: { $regex: /^tax_seed_/ } });
 
       await this.updateOne("organizations", { id: organizationId }, { workspaceMode: "LIVE" });
     });

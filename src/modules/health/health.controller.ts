@@ -1,3 +1,4 @@
+import { QueueService } from "../queue/queue.service";
 import { metrics } from "./metrics";
 import {
   Controller,
@@ -17,6 +18,7 @@ export class HealthController {
   constructor(
     private readonly db: DatabaseService,
     private readonly storage: StorageService,
+    private readonly queue:QueueService,
   ) {}
 
   @Get("status")
@@ -29,7 +31,8 @@ export class HealthController {
     } catch {
       throw new ServiceUnavailableException("Storage check failed");
     }
-    return { ok: true, checks: ["API", "Database read"], at: new Date().toISOString() };
+    if (!await this.queue.queueReady()) throw new ServiceUnavailableException("Queue readiness check failed");
+    return { ok: true, checks: ["API", "Database read", "Queue"], at: new Date().toISOString() };
   }
   @Get("metrics")
   @ApiBearerAuth("bearer")

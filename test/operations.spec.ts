@@ -372,6 +372,14 @@ describe("Orders and availability", () => {
       );
     try {
       const a = { kind: "sheet", evidence };
+      const originalGrant = process.env.ORDER_SHEETS_JSON!;
+      const scopes = JSON.parse(originalGrant);
+      scopes[org].owner = "different-owner";
+      process.env.ORDER_SHEETS_JSON = JSON.stringify(scopes);
+      expect((await read()).sheet).toBe(false);
+      await act(a, auth, 400);
+      expect(mock).not.toHaveBeenCalled();
+      process.env.ORDER_SHEETS_JSON = originalGrant;
       expect((await act(a)).imported).toBe(1);
       expect((await act(a)).imported).toBe(0);
       qty = 9;

@@ -1148,6 +1148,8 @@ export const GrowthRankObservationMongoSchema = new Schema(
   },
   { versionKey: false, collection: "growth_rank_observations" },
 );
+GrowthRankObservationMongoSchema.index({ organizationId: 1, observedAt: -1 });
+GrowthRankObservationMongoSchema.index({ organizationId: 1, platform: 1, observedAt: -1 });
 GrowthRankObservationMongoSchema.index({ organizationId: 1, dedupHash: 1 }, { unique: true });
 GrowthRankObservationMongoSchema.index({
   organizationId: 1,
@@ -1190,6 +1192,8 @@ export const GrowthPriceObservationMongoSchema = new Schema(
   },
   { versionKey: false, collection: "growth_price_observations" },
 );
+GrowthPriceObservationMongoSchema.index({ organizationId: 1, observedAt: -1 });
+GrowthPriceObservationMongoSchema.index({ organizationId: 1, platform: 1, observedAt: -1 });
 GrowthPriceObservationMongoSchema.index({ organizationId: 1, dedupHash: 1 }, { unique: true });
 GrowthPriceObservationMongoSchema.index({
   organizationId: 1,
@@ -1261,6 +1265,7 @@ export const GrowthAdRecordMongoSchema = new Schema(
   },
   { versionKey: false, collection: "growth_ad_records" },
 );
+GrowthAdRecordMongoSchema.index({ organizationId: 1, date: -1 });
 GrowthAdRecordMongoSchema.index({ organizationId: 1, lineHash: 1 }, { unique: true });
 GrowthAdRecordMongoSchema.index({ organizationId: 1, platform: 1, date: -1, city: 1 });
 export const GrowthAdRecordModel =

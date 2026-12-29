@@ -1,3 +1,4 @@
+import { credentialState } from "./marketplace";
 import { status, sourcesFor, reliability, evaluate, reconcileQuality } from "./reliability";
 import {
   ConflictException,
@@ -22,7 +23,7 @@ import { platforms, RateLimit } from "./marketplace";
 import { collectPages, configuredSources } from "./partner-collection";
 import {
   controls,
-  coverage,
+  coverage, coverageScopes,
   defaults,
   parseTargets,
   streams,
@@ -32,7 +33,11 @@ import {
 
 type Command = z.infer<typeof controls>;
 type Payload = CollectionState["payload"];
-type Stock = (u: User, p: QCommPlatform) => Promise<{ message: string; review?: boolean }>;
+type Stock = (
+  u: User,
+  p: QCommPlatform,
+  sheet?: boolean,
+) => Promise<{ message: string; review?: boolean }>;
 function record(
   p: Payload,
   actor: string,
@@ -40,8 +45,10 @@ function record(
   action: string,
   message: string,
   scheduled = false,
+  started?: number,
 ) {
   p.history.unshift({
+    durationMs: started === undefined ? undefined : Math.max(0, Date.now() - started),
     at: Date.now(),
     actor,
     stream,
@@ -106,17 +113,15 @@ export class CollectionService {
     const config = configuredSources(),
       db = this.db,
       f = { organizationId: org.id };
-    const [states, stock, watchlist, ranks, prices, ads, runs] = await Promise.all([
+    const now = Date.now();
+    const [states, stock, watchlist, runs] = await Promise.all([
       db.findMany("collectionStates", f),
       availabilityForGrowth(db, org),
       db.findMany("growthKeywords", f),
-      db.findMany("growthRankObservations", f),
-      db.findMany("growthPriceObservations", f),
-      db.findMany("growthAdRecords", f),
       db.findMany("marketplaceRuns", f),
     ]);
     const completed = new Set(runs.map((r) => r.payload.replay));
-    const now = Date.now();
+    const { ranks, prices, ads } = await db.coverageEvidence(org.id, now, coverageScopes({states, watchlist}));
     return {
       now,
       canWrite: allowed(u, org, "all", true),
@@ -172,7 +177,10 @@ export class CollectionService {
       } else {
         const s = (p.sources[a.stream] ??= {});
         check(
-          !a.enabled || configuredSources().get(org, a.platform, a.stream),
+          !a.enabled ||
+            ["Active", "Expiry unknown", "Renew soon"].includes(
+              credentialState(configuredSources().get(org, a.platform, a.stream)),
+            ),
           "Connect an authorized source first.",
         );
         s.schedule = { enabled: a.enabled, minutes: a.minutes, owner: org.ownerUserId };
@@ -206,26 +214,37 @@ export class CollectionService {
       const s = (p.sources[stream] ??= {}),
         now = Date.now(),
         info = status(s, g, org.ownerUserId, now);
+      check(info.connected, "Feed access expired. Rotate the grant and sync again.");
       if (scheduled && (info.running || info.nextAt === null || info.nextAt > now)) return null;
       if (info.running) throw new ConflictException("A collection is already running.");
       if (s.retryAt && s.retryAt > now) throw new RateLimit(s.retryAt);
       s.lease = { id, until: now + 480000 };
       s.lastAttempt = now;
       const sourceKey = sha256Hex(g.url);
-      return { g, sourceKey, cursor: s.sourceKey === sourceKey ? s.cursor : undefined };
+      return {
+        g,
+        started: now,
+        sourceKey,
+        cursor: s.sourceKey === sourceKey ? s.cursor : undefined,
+      };
     });
     if (!job) return { message: "Not due." };
     try {
       if (stream !== "stock") await meter(this.db, organizationId, "automations");
-      const result = stream === "stock" ? await stock(u, platform) : null;
+      const result = stream === "stock" ? await stock(u, platform, "sheet" in job.g) : null;
       const page =
-        stream === "stock" ? null : await collectPages(job.g, platform, stream, job.cursor);
+        stream === "stock" || "sheet" in job.g
+          ? null
+          : await collectPages(job.g, platform, stream, job.cursor);
       return await this.mutate(organizationId, platform, async (p, org) => {
         const s = p.sources[stream];
         if (s?.lease?.id !== id) throw new ConflictException("Collection lease expired.");
+        const activeGrant = configuredSources().get(org, platform, stream);
         if (
           !allowed(u, org, fromCollection ? "all" : stream, true) ||
-          configuredSources().get(org, platform, stream)?.url !== job.g.url
+          activeGrant?.url !== job.g.url ||
+          activeGrant.token !== job.g.token ||
+          credentialState(activeGrant) === "Expired"
         )
           throw new ForbiddenException("Source access changed.");
         let message = result?.message ?? "No changes.";
@@ -253,7 +272,7 @@ export class CollectionService {
         delete s.lease;
         delete s.retryAt;
         if (!result?.review) s.lastSuccess = Date.now();
-        record(p, u.id, stream, s.outcome, message, scheduled);
+        record(p, u.id, stream, s.outcome, message, scheduled, job.started);
         return result ?? { message };
       });
     } catch (e) {
@@ -273,7 +292,7 @@ export class CollectionService {
         s.message = message;
         s.failures = (s.failures ?? 0) + 1;
         if (e instanceof RateLimit) s.retryAt = e.retryAt;
-        record(p, u.id, stream, "Failed", message, scheduled);
+        record(p, u.id, stream, "Failed", message, scheduled, job.started);
       });
       if (e instanceof HttpException && stream === "stock") throw e;
       throw new HttpException(message, e instanceof HttpException ? e.getStatus() : 503);
@@ -285,7 +304,7 @@ export class CollectionService {
     for (const m of markets) {
       if (
         !m.rows.length &&
-        !m.sources.some((s) => s.connected || s.lastAttempt) &&
+        !m.sources.some((s) => s.connected || s.lastAttempt || s.credential === "Expired") &&
         !m.byKind.some((k) => k.latest) &&
         !m.checks.length
       )

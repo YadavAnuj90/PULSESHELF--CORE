@@ -107,7 +107,10 @@ describe("Marketplace data", () => {
       enabled: true,
       createdAt: at,
     });
-    const payload = { kind: "csv", csv: csv({ po: "P37", units: "10", cost: "30.25", days: "30" }) };
+    const payload = {
+      kind: "csv",
+      csv: csv({ po: "P37", units: "10", cost: "30.25", days: "30" }),
+    };
     const result = await Promise.all([post(payload).expect(201), post(payload).expect(201)]);
     expect(result.map((x) => x.body.orders).sort()).toEqual([0, 1]);
     expect(await db.count("poRecords", { organizationId: org })).toBe(1);
@@ -120,6 +123,22 @@ describe("Marketplace data", () => {
     expect(d.rows[0].price).toBe(4025);
     expect(JSON.stringify(d)).not.toContain("baseCogs");
   });
+  it("compares matched inventory, conflicting prices and missing evidence without modifying imports", async () => {
+    const before = await read();
+    const compare = (csv: string) =>
+      request(app.getHttpServer())
+        .post(path + "/collection/compare")
+        .set("Authorization", auth)
+        .send({ platform: "Blinkit", csv });
+    const result = await compare(csv({ pack: "1000 g" })).expect(201);
+    expect(result.body.rows[0]).toMatchObject({ outcome: "Matched" });
+    expect((await compare(csv({ price: "41" }))).body.rows[0]).toMatchObject({
+      outcome: "Mismatch",
+      different: ["price"],
+    });
+    expect((await compare(csv({ store: "TEST2" }))).body.rows[0].outcome).toBe("Missing");
+    expect((await read()).rows).toEqual(before.rows);
+  });
   it("preserves data on conflicting stock, EAN checksum, future time and altered PO", async () => {
     for (const fields of [
       { qty: "5" },
@@ -129,7 +148,9 @@ describe("Marketplace data", () => {
       { po: "P37", units: "5", cost: "30", days: "30", observed: new Date().toISOString() },
     ])
       await post({ kind: "csv", csv: csv(fields) }).expect(400);
-    expect((await read()).runs.filter((r: { status: string }) => r.status === "Failed")).toHaveLength(5);
+    expect(
+      (await read()).runs.filter((r: { status: string }) => r.status === "Failed"),
+    ).toHaveLength(5);
     expect((await db.findOne("pinCodeMonitors", { id: "feed37pin" }))?.lastStatus).toBe("OOS");
   });
   it("queues unknown variants, isolates tenants, binds the platform listing and replays once", async () => {
@@ -161,7 +182,9 @@ describe("Marketplace data", () => {
   });
   it("retries transient outages, checkpoints only on success, respects rate limits and masks grants", async () => {
     process.env.MARKETPLACE_FEEDS_JSON = JSON.stringify({
-      [org]: { Zepto: { kind: "partner", url: "https://example.invalid/feed", token: "private-token" } },
+      [org]: {
+        Zepto: { kind: "partner", url: "https://example.invalid/feed", token: "private-token" },
+      },
     });
     const stub = jest.spyOn(global, "fetch").mockRejectedValue(new Error("offline"));
     try {
@@ -184,7 +207,9 @@ describe("Marketplace data", () => {
       await sync().expect(503);
       expect(stub).toHaveBeenCalledTimes(5);
       expect(String(stub.mock.calls[4][0])).toContain("cursor=cursor1");
-      stub.mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "120" } }));
+      stub.mockResolvedValueOnce(
+        new Response("", { status: 429, headers: { "retry-after": "120" } }),
+      );
       await sync().expect(503);
       await sync().expect(503);
       expect(stub).toHaveBeenCalledTimes(6);
@@ -220,9 +245,10 @@ describe("Marketplace data", () => {
     }
   });
   it("prevents substring matches and disallows changes by operations staff", async () => {
-    await post({ kind: "csv", csv: csv({ listing: "BADPACK", pack: "1g", variant: "lassic" }) }).expect(
-      201,
-    );
+    await post({
+      kind: "csv",
+      csv: csv({ listing: "BADPACK", pack: "1g", variant: "lassic" }),
+    }).expect(201);
     expect((await read()).review[0].items[0].listing).toBe("BADPACK");
     for (const role of ["agency_buyer", "ops"]) {
       const inv = await request(app.getHttpServer())
@@ -272,7 +298,9 @@ describe("Marketplace data", () => {
       await Promise.all([worker.tick(), worker.tick()]);
       await worker.tick();
       expect(stub).toHaveBeenCalledTimes(1);
-      expect((await read()).rows.find((r: { pin: string }) => r.pin === "122099").status).toBe("OOS");
+      expect((await read()).rows.find((r: { pin: string }) => r.pin === "122099").status).toBe(
+        "OOS",
+      );
     } finally {
       stub.mockRestore();
       delete process.env.MARKETPLACE_FEEDS_JSON;
@@ -327,8 +355,100 @@ describe("Marketplace data", () => {
     await post({ kind: "csv", csv: csv() }).expect(201);
     expect(
       (await read()).rows.find(
-        (r: { platform: string; listing: string }) => r.platform === "Blinkit" && r.listing === "A1",
+        (r: { platform: string; listing: string }) =>
+          r.platform === "Blinkit" && r.listing === "A1",
       ).observed,
     ).toBe(time);
+  });
+  it("collects authorized spreadsheet tabs on a schedule, avoids duplicate pulls and never returns secrets", async () => {
+    const prev = process.env.ORDER_SHEETS_JSON;
+    const owner = (await db.findOne("organizations", { id: org }))!.ownerUserId;
+    const config = {
+      owner,
+      sheetId: "test",
+      clientId: "test",
+      refreshToken: "secret-sheet",
+      clientSecret: "private",
+      platforms: ["Instamart"],
+      minutes: 10,
+    };
+    process.env.ORDER_SHEETS_JSON = JSON.stringify({ [org]: config });
+    const spy = jest.spyOn(global, "fetch").mockImplementation(async (url) => {
+      if (String(url).startsWith("https://oauth2.googleapis.com/"))
+        return Response.json({ access_token: "temp" });
+      expect(String(url)).toContain("Instamart!A1:Q502");
+      return Response.json({
+        values: [
+          header.split(","),
+          Object.values(line({ listing: "SHEET", observed: new Date().toISOString() })),
+        ],
+      });
+    });
+    try {
+      const controller = app.get(MarketplaceController);
+      await controller.tick();
+      await controller.tick();
+      const report = (
+        await request(app.getHttpServer())
+          .get(path + "/collection")
+          .set("Authorization", auth)
+          .expect(200)
+      ).body;
+      const s = report.markets
+        .find((m: any) => m.platform === "Instamart")
+        .sources.find((s: any) => s.stream === "stock");
+      await post({ kind: "sheet", platform: "Minutes" }).expect(400);
+      expect(spy.mock.calls.some(([url]) => String(url).includes("Minutes!"))).toBe(false);
+      expect(s.provider).toBe("Seller spreadsheet");
+      expect(s.lastAttempt).toBeTruthy();
+      expect(s.performance.attempts).toBe(1);
+      expect(s.outcome).not.toBe("Failed");
+      expect(spy.mock.calls.filter(([url]) => String(url).includes("Instamart!")).length).toBe(1);
+      expect(JSON.stringify(report)).not.toContain("secret-sheet");
+    } finally {
+      spy.mockRestore();
+      if (prev === undefined) delete process.env.ORDER_SHEETS_JSON;
+      else process.env.ORDER_SHEETS_JSON = prev;
+    }
+  });
+  it("versions a closed seller reading once without mutating current inventory, POs or the source", async () => {
+    const data = { listing: "HIST", store: "HIST1", pin: "122002" };
+    const observed = new Date(Date.now() - 7200000).toISOString();
+    const later = new Date(Date.now() - 3600000).toISOString();
+    await post({ kind: "csv", csv: csv({ ...data, observed }) }).expect(201);
+    const compare = async (at: string) =>
+      (
+        await request(app.getHttpServer())
+          .post(path + "/collection/compare")
+          .set("Authorization", auth)
+          .send({ platform: "Blinkit", csv: csv({ ...data, observed: at, price: "41" }) })
+          .expect(201)
+      ).body.rows[0];
+    expect((await compare(observed)).correctable).toBe(false);
+    await post({
+      kind: "csv",
+      csv: csv({ ...data, observed: later, status: "IN_STOCK", qty: "5" }),
+    }).expect(201);
+    const row = await compare(observed);
+    expect(row.correctable).toBe(true);
+    const correct = (version: string) =>
+      request(app.getHttpServer())
+        .post(path + "/collection/correct")
+        .set("Authorization", auth)
+        .send({
+          platform: "Blinkit",
+          row: 0,
+          version,
+          reason: "Seller evidence EXPORT-1",
+          csv: csv({ ...data, observed, price: "41" }),
+        });
+    const before = await read();
+    const results = await Promise.all([correct(row.version), correct(row.version)]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 400]);
+    expect((await compare(observed)).outcome).toBe("Matched");
+    expect((await read()).rows).toEqual(before.rows);
+    const original = await db.findOne("marketplaceRuns", { organizationId: org, id: row.run });
+    expect(original?.payload.lines[0].price).toBe(4025);
+    expect((await compare(later)).correctable).toBe(false);
   });
 });

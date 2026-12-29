@@ -96,6 +96,22 @@ type Point = {
 const ratio = (pct: number) => 1 + pct / 100;
 const round = (n: number) => Math.round(n * 100) / 100;
 const average = (ns: number[]) => ns.reduce((a, b) => a + b, 0) / ns.length;
+// Historical, one-day-ahead estimates. A target day's sales never enter its own baseline.
+function estimate(units: Map<string, number>, d: string, dates: string[]) {
+  const prior = dates.filter((v) => v < d && Date.parse(d) - Date.parse(v) <= 28 * day);
+  if (prior.length < 7 || Date.parse(d) - Date.parse(prior.at(-1)!) > 7 * day) return null;
+  const buckets = Array.from({ length: 7 }, () => [] as number[]);
+  for (const v of prior) buckets[new Date(v).getUTCDay()].push(units.get(v)!);
+  const weekday = buckets.every((bucket) => bucket.length >= 2);
+  const expected = average(
+    weekday ? buckets[new Date(d).getUTCDay()] : prior.map((v) => units.get(v)!),
+  );
+  return { expected, weekday, samples: prior.length };
+}
+function radius(errors: number[]) {
+  if (errors.length < 10) return null;
+  return [...errors].sort((a, b) => a - b)[Math.ceil((errors.length + 1) * 0.9) - 1];
+}
 export function demandIndex(events: OperationsEvent[], now: number) {
   const byStore = new Map<string, Map<string, DemandDay>>();
   const daily = new Map<string, Map<string, { at: number; units: number }>>();
@@ -129,9 +145,9 @@ export function demandIndex(events: OperationsEvent[], now: number) {
   const scheduled = [...byStore.values()].flatMap((rs) =>
     [...rs.values()].filter((r) => r.date >= today && (r.season || r.promo)),
   );
-  const forecast = (p: Point) => {
-    const k = key(p.platform, p.store, p.sku),
-      calendar = byStore.get(k);
+  const cache = new Map<string, ReturnType<typeof model>>();
+  function model(k: string) {
+    const calendar = byStore.get(k);
     const units = new Map<string, number>();
     for (const [d, r] of daily.get(k) ?? []) units.set(d, r.units);
     for (const r of calendar?.values() ?? [])
@@ -141,6 +157,53 @@ export function demandIndex(events: OperationsEvent[], now: number) {
         if (n != null) units.set(r.date, n / (ratio(r.season) * ratio(r.promo)));
       }
     const dates = [...units.keys()].sort();
+    const errors: number[] = [];
+    const tests = dates.flatMap((d) => {
+      const result = estimate(units, d, dates);
+      if (!result) return [];
+      const spread = radius(errors);
+      const actual = units.get(d)!;
+      const error = Math.abs(result.expected - actual);
+      errors.push(error);
+      return [
+        {
+          date: d,
+          expected: round(result.expected),
+          actual: round(actual),
+          samples: result.samples,
+          weekday: result.weekday,
+          error,
+          spread: spread === null ? null : round(spread),
+          hit: spread === null ? null : error <= spread,
+        },
+      ];
+    });
+    return { units, dates, tests, calendar };
+  }
+  function series(k: string) {
+    if (!cache.has(k)) cache.set(k, model(k));
+    return cache.get(k)!;
+  }
+  function historical(platform: string, store: string, sku: string, at: number, fallback?: number) {
+    const k = key(platform, store, sku);
+    if (!byStore.has(k) && !daily.has(k)) return null;
+    const { units, dates, tests, calendar } = series(k);
+    const d = date(at),
+      special = calendar?.get(d);
+    const baseline = estimate(units, d, dates);
+    if (!baseline && (!fallback || !special)) return null;
+    const factor = ratio(special?.season ?? 0) * ratio(special?.promo ?? 0);
+    const spread = baseline ? radius(tests.filter((t) => t.date < d).map((t) => t.error)) : null;
+    return {
+      rate: (baseline?.expected ?? fallback!) * factor,
+      basis: baseline?.weekday ? "Weekday history" : baseline ? "Recent history" : "Run rate",
+      factor,
+      samples: baseline?.samples ?? 0,
+      spread: spread === null ? null : spread * factor,
+    };
+  }
+  const forecast = (p: Point) => {
+    const { units, dates, tests, calendar } = series(key(p.platform, p.store, p.sku));
     const last = dates.at(-1);
     const use = last && last >= date(now - 7 * day);
     const recent = use ? dates.slice(-28) : [];
@@ -162,11 +225,21 @@ export function demandIndex(events: OperationsEvent[], now: number) {
         : recent.length >= 7
           ? "Medium"
           : "Low";
+    // Walk forward over completed normalized days only. Never train on the held-out date.
+    const validation = tests.filter((t) => recent.includes(t.date));
+    const measured = validation.filter((t) => t.hit !== null);
+    const observed = validation.reduce((sum, r) => sum + r.actual, 0);
+    const absolute = validation.reduce((sum, r) => sum + r.error, 0);
+    const p90 = radius(validation.map((t) => t.error));
+    const safetyUnits = p90 === null ? null : Math.ceil(p90 * Math.sqrt(Math.max(1, p.lead)));
     const start = Date.parse(today) - ist;
     const horizon = Math.max(7, Math.min(120, Math.ceil(p.lead + p.safety)));
     const dailyPlan = [];
     let required = 0,
       week = 0,
+      month = 0,
+      weekSpread = 0,
+      monthSpread = 0,
       cumulative = 0,
       empty: number | null = p.qty === 0 ? now : null;
     for (let i = 0; i <= 120; i++) {
@@ -191,11 +264,14 @@ export function demandIndex(events: OperationsEvent[], now: number) {
       const span = (end: number) => Math.max(0, Math.min(t + day, now + end * day) - from) / day;
       required += span(horizon) * amount;
       week += span(7) * amount;
+      month += span(30) * amount;
+      weekSpread += span(7) * factor * (p90 ?? 0);
+      monthSpread += span(30) * factor * (p90 ?? 0);
       const segment = span(120) * amount;
       if (empty === null && p.qty !== null && amount > 0 && cumulative + segment >= p.qty - 1e-9)
         empty = Math.round(from + (Math.max(0, p.qty - cumulative) * day) / amount);
       cumulative += segment;
-      if (i >= Math.max(13, horizon) && empty !== null) break;
+      if (i >= Math.max(30, horizon) && empty !== null) break;
     }
     const target = base === null ? null : Math.ceil(required - 1e-8);
     const need = target === null || p.qty === null ? null : Math.max(0, target - p.qty - p.inbound);
@@ -213,6 +289,51 @@ export function demandIndex(events: OperationsEvent[], now: number) {
       lastSaleDay: last ?? null,
       normal: base === null ? null : round(base),
       week: base === null ? null : round(week),
+      month: base === null ? null : round(month),
+      checkpoints: [6, 12, 24, 48, 72].map((hours) => ({
+        hours,
+        out:
+          p.qty === null
+            ? null
+            : p.qty === 0
+              ? true
+              : base === null || confidence === "Low"
+                ? null
+                : empty !== null && empty <= now + hours * 3600000,
+      })),
+      backtest: {
+        days: validation.length,
+        trials: validation.map(({ error, ...t }) => ({ ...t, error: round(error) })),
+        scored: measured.length,
+        coverage: measured.length
+          ? round((100 * measured.filter((t) => t.hit).length) / measured.length)
+          : null,
+        dailyRange:
+          p90 === null || dailyPlan[0]?.units == null
+            ? null
+            : (() => {
+                const plan = dailyPlan[0],
+                  width = p90 * ratio(plan.season) * ratio(plan.promo);
+                return [round(Math.max(0, plan.units! - width)), round(plan.units! + width)];
+              })(),
+        mae: validation.length ? round(absolute / validation.length) : null,
+        wape: observed > 0 ? round((100 * absolute) / observed) : null,
+        last: validation.length
+          ? {
+              date: validation.at(-1)!.date,
+              expected: validation.at(-1)!.expected,
+              actual: validation.at(-1)!.actual,
+            }
+          : null,
+      },
+      uncertainty:
+        p90 === null
+          ? null
+          : {
+              week: [round(Math.max(0, week - weekSpread)), round(week + weekSpread)],
+              month: [round(Math.max(0, month - monthSpread)), round(month + monthSpread)],
+              safetyUnits,
+            },
       empty,
       cover: empty === null ? null : (empty - now) / 3600000,
       orderBy: empty === null || p.lead === 0 ? null : empty - p.lead * day,
@@ -226,7 +347,7 @@ export function demandIndex(events: OperationsEvent[], now: number) {
       dailyPlan,
     };
   };
-  return { forecast, revision, lastImport, scheduled };
+  return { historical, forecast, revision, lastImport, scheduled };
 }
 export type Forecast = ReturnType<ReturnType<typeof demandIndex>["forecast"]>;
 export type ForecastLocation = Forecast & {

@@ -1,10 +1,11 @@
+import { lossLedger, opportunities, decisionReview } from "./advisory";
 import { evaluate, sourcesFor } from "../connectors/reliability";
 import { configuredSources } from "../connectors/partner-collection";
-import { coverage } from "../connectors/coverage";
+import { coverage, coverageScopes } from "../connectors/coverage";
 import { BadRequestException } from "@nestjs/common";
 import { z } from "zod";
 import { sha256Hex } from "../../common/utils/crypto.util";
-import { hours, open, paisa, safe } from "../../common/finance";
+import { hours, open, paisa } from "../../common/finance";
 import type { DatabaseService } from "../../database/database.service";
 import type { Organization, User } from "../../database/database.types";
 import { resolveEffectiveRole } from "../../common/utils/rbac.util";
@@ -52,7 +53,7 @@ export const commandSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type Command = z.infer<typeof commandSchema>;
-export type Query = z.infer<typeof range>;
+export type Query = z.infer<typeof range> & { view?: "overview" };
 export type Issue = {
   key: string;
   area: "Inventory" | "Shelf" | "Price" | "Ads" | "Finance" | "Orders";
@@ -146,35 +147,7 @@ export function estimateLoss(
     intervals: { start: number; end: number; dailyPaisa: number }[];
   }[],
 ) {
-  const groups = new Map<string, Map<number, number[]>>();
-  let missing = 0;
-  for (const r of rows) {
-    if (r.oos && !r.intervals.length) missing++;
-    const k = JSON.stringify([r.platform, r.store || r.pin, r.sku]);
-    const times = groups.get(k) ?? new Map<number, number[]>();
-    for (const i of r.intervals) {
-      for (const [time, n] of [
-        [i.start, i.dailyPaisa],
-        [i.end, -i.dailyPaisa],
-      ])
-        times.set(time, [...(times.get(time) ?? []), n]);
-    }
-    if (times.size) groups.set(k, times);
-  }
-  let value = 0;
-  for (const times of groups.values()) {
-    const active: number[] = [];
-    let prev = 0;
-    for (const t of [...times.keys()].sort((x, y) => x - y)) {
-      if (active.length) value += ((t - prev) / 86400000) * Math.max(...active);
-      for (const n of times.get(t)!) {
-        if (n >= 0) active.push(n);
-        else active.splice(active.indexOf(-n), 1);
-      }
-      prev = t;
-    }
-  }
-  return { value: groups.size ? safe(Math.round(value)) : null, missing, priced: groups.size };
+  return lossLedger(rows).summary;
 }
 export function taskState(record: DeskRecord | undefined, today: string) {
   if (!record || record.payload.kind !== "task")
@@ -237,6 +210,16 @@ export async function commandData(
     f = { organizationId };
   const { from, to, platform, days, end, start } = bounds(query, now);
   const today = ist(now);
+  const indexed = db.driverInfo?.activeDriver === "mongodb";
+  const includeSetup = access.setup && query.view !== "overview";
+  const scope = { ...f, ...(platform ? { platform } : {}) };
+  const window = (at: number) =>
+    indexed
+      ? {
+          ...scope,
+          observedAt: { $gte: new Date(at).toISOString(), $lte: new Date(end).toISOString() },
+        }
+      : f;
   const within = (at: string) => Date.parse(at) >= start && Date.parse(at) <= end;
   const match = (v: { platform: string }) => !platform || v.platform === platform;
   const [
@@ -260,17 +243,19 @@ export async function commandData(
     access.stock ? db.findMany("marketplaceRuns", f) : [],
     access.stock ? db.findMany("operationsEvents", f, { sort: { sequence: 1 } }) : [],
     access.stock ? db.findMany("darkStoreStocks", f) : [],
-    db.findMany("growthRankObservations", f),
-    db.findMany("growthPriceObservations", f),
+    db.findMany("growthRankObservations", window(start - 30 * 86400000)),
+    db.findMany("growthPriceObservations", window(start)),
     db.findMany("growthPriceEvents", f),
     db.findMany("growthKeywords", f),
-    access.ads ? db.findMany("growthAdRecords", f) : [],
+    access.ads
+      ? db.findMany("growthAdRecords", indexed ? { ...scope, date: { $gte: from, $lte: to } } : f)
+      : [],
     access.ads ? db.findOne("growthManagedAdsConfigs", f) : null,
     db.findMany("collectionStates", f),
     access.finance ? db.findMany("reconciliations", f) : [],
     access.stock ? db.findMany("poRecords", f) : [],
     db.findMany("growthDesk", f),
-    access.catalog ? db.findMany("skus", f) : [],
+    includeSetup && access.catalog ? db.findMany("skus", f) : [],
   ]);
   const freshness = (k: "rank" | "price" | "stock" | "ads") =>
     Object.fromEntries(states.map((s) => [s.platform, s.payload.rules[k]]));
@@ -302,9 +287,13 @@ export async function commandData(
           {
             stock: { pins: pinData, stores: storeData },
             watchlist: watches,
-            ranks,
-            prices,
-            ads,
+            ...(indexed
+              ? await db.coverageEvidence(
+                  organizationId,
+                  now,
+                  coverageScopes({ states, watchlist: watches }, platform),
+                )
+              : { ranks, prices, ads }),
             states,
           },
           now,
@@ -577,7 +566,7 @@ export async function commandData(
       : [],
   );
   const tracked = records.filter((r) => r.payload.kind === "task");
-  const indexed = new Map(tracked.map((r) => [r.id, r]));
+  const actionsByKey = new Map(tracked.map((r) => [r.id, r]));
   const eligible = (s: Issue) =>
     s.area === "Finance"
       ? access.finance
@@ -600,7 +589,7 @@ export async function commandData(
   ];
   const tasks = [...new Map(all.map((i) => [i.key, i])).values()]
     .map((i) => {
-      const rec = indexed.get(i.key);
+      const rec = actionsByKey.get(i.key);
       const state = taskState(access.manage ? rec : undefined, today);
       if (!access.finance && i.area === "Inventory")
         return {
@@ -636,7 +625,11 @@ export async function commandData(
       name: user.name,
       role: access.role === "founder" ? "founder" : access.role === "ca" ? "ca" : "ops",
     });
+  const ledger = access.finance ? lossLedger(pins) : null;
+  const opportunity = opportunities(price, rank.rankCells, adRows, access.finance ? pins : [], end);
   return {
+    opportunity,
+    review: access.manage && to === today ? decisionReview(tasks, end) : null,
     dataHealth,
     access,
     today,
@@ -649,7 +642,9 @@ export async function commandData(
     changes: changes.slice(0, 10),
     health,
     target,
-    loss: access.finance ? estimateLoss(pins) : null,
+    loss: ledger?.summary ?? null,
+    pinLoss: ledger?.pins.slice(0, 100) ?? [],
+    lossRows: ledger?.rows.sort((a, b) => b.value - a.value).slice(0, 500) ?? [],
     tasks: access.manage
       ? tasks
       : tasks
@@ -665,16 +660,17 @@ export async function commandData(
           })),
     members: access.manage ? members : [],
     views,
-    setup: access.setup
+    profileSaved: access.setup && saved?.kind === "profile",
+    setup: includeSetup
       ? {
           config: saved?.kind === "profile" ? saved.config : null,
           revision: records.find((r) => r.payload.kind === "profile")?.revision ?? 0,
           catalog: catalog.map((s) => s.internalSku).sort(),
           monitors: monitors.length,
           keywords: watches.filter((w) => w.active).length,
-          ads: ads.length,
-          shelf: ranks.length,
-          prices: prices.length,
+          ads: indexed && access.ads ? await db.count("growthAdRecords", f) : ads.length,
+          shelf: indexed ? await db.count("growthRankObservations", f) : ranks.length,
+          prices: indexed ? await db.count("growthPriceObservations", f) : prices.length,
         }
       : null,
   };

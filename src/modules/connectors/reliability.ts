@@ -1,3 +1,4 @@
+import { credentialState } from "./marketplace";
 import type { Organization, QCommPlatform } from "../../database/database.types";
 import { streams, type SourceState } from "./coverage";
 import type { configuredSources } from "./partner-collection";
@@ -7,6 +8,8 @@ import type { CollectionState, Stream, coverage } from "./coverage";
 
 type Market = ReturnType<typeof coverage>[number];
 type Source = {
+  credential?: ReturnType<typeof credentialState>;
+  expiresAt?: number;
   stream: Stream;
   connected: boolean;
   enabled: boolean;
@@ -79,6 +82,18 @@ export function evaluate(m: Market, sources: Source[], review: number, now: numb
     });
   }
   for (const s of sources) {
+    if (s.credential === "Expired" || s.credential === "Renew soon") {
+      issues.push({
+        key: "access-" + s.stream,
+        stream: s.stream,
+        title: s.stream + " credentials",
+        severity: s.credential === "Expired" ? "Critical" : "Warning",
+        detail:
+          s.credential === "Expired" ? "Access has expired" : "Access expires within seven days",
+        advice: "Rotate the server-side grant, reload the connection and run a successful sync.",
+        fingerprint: fingerprint([s.stream, s.credential, s.expiresAt]),
+      });
+    }
     const retry = (s.retryAt ?? 0) > now;
     const late =
       s.enabled &&
@@ -89,7 +104,7 @@ export function evaluate(m: Market, sources: Source[], review: number, now: numb
       now > s.nextAt + Math.max(300000, s.minutes * 15000);
     const reviewNeeded = s.stream === "stock" && review > 0;
     const reason =
-      s.enabled && !s.connected
+      s.enabled && !s.connected && s.credential !== "Expired"
         ? "Disconnected"
         : retry
           ? "Rate limited"
@@ -210,15 +225,20 @@ export function reliability(
 
 type Grant = ReturnType<ReturnType<typeof configuredSources>["get"]>;
 export function status(s: SourceState, g: Grant, owner: string, now: number) {
+  const credential = credentialState(g, now);
+  const connected = !!g && credential !== "Expired";
   const cfg = s.schedule;
   const enabled = cfg ? cfg.enabled && cfg.owner === owner : !!(g?.owner && g.minutes);
   const minutes = cfg?.minutes ?? g?.minutes ?? 60;
   const failures = s.failures ?? 0;
   const delay = failures ? Math.min(minutes, 5 * 2 ** Math.min(failures - 1, 8)) : minutes;
   const nextAt =
-    g && enabled ? Math.max(s.retryAt ?? 0, (s.lastAttempt ?? 0) + delay * 60000) : null;
+    connected && enabled ? Math.max(s.retryAt ?? 0, (s.lastAttempt ?? 0) + delay * 60000) : null;
   return {
-    connected: !!g,
+    connected,
+    credential: credential as ReturnType<typeof credentialState>,
+    expiresAt: g?.expiresAt ? Date.parse(g.expiresAt) : undefined,
+    provider: g?.provider ?? (g ? "Authorized feed" : "Unconfigured"),
     enabled,
     minutes,
     running: (s.lease?.until ?? 0) > now,
@@ -232,6 +252,21 @@ export function status(s: SourceState, g: Grant, owner: string, now: number) {
   };
 }
 
+export function sourcePerformance(history: CollectionState["payload"]["history"], stream: Stream) {
+  const attempts = history.filter(
+    (h) => h.stream === stream && ["Success", "Failed", "Review"].includes(h.action),
+  );
+  const successful = attempts.filter((h) => h.action === "Success").length;
+  const durations = attempts
+    .flatMap((h) => (h.durationMs === undefined ? [] : [h.durationMs]))
+    .sort((a, b) => a - b);
+  return {
+    attempts: attempts.length,
+    successful,
+    score: attempts.length ? Math.round((100 * successful) / attempts.length) : null,
+    p95Ms: durations.length ? durations[Math.ceil(0.95 * durations.length) - 1] : null,
+  };
+}
 export function sourcesFor(
   config: ReturnType<typeof configuredSources>,
   org: Organization,
@@ -243,6 +278,7 @@ export function sourcesFor(
     .filter((k) => platform !== "Minutes" || k !== "ads")
     .map((stream) => ({
       stream,
+      performance: sourcePerformance(p?.history ?? [], stream),
       ...status(p?.sources[stream] ?? {}, config.get(org, platform, stream), org.ownerUserId, now),
     }));
 }

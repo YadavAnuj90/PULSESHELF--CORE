@@ -9,7 +9,7 @@ export const SignupSchema = z.object({
     .regex(/[A-Za-z]/, "Password must contain at least one letter.")
     .regex(/\d/, "Password must contain at least one number."),
   role: z.enum(["brand", "ca", "agency"], {
-    errorMap: () => ({ message: "Choose Brand, CA, or Agency." }),
+    error: "Choose Brand, CA, or Agency.",
   }),
   brandName: z.string().trim().optional().default(""),
 });

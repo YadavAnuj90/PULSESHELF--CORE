@@ -28,7 +28,7 @@ import { EmailService } from "../email/email.service";
 import { check, norm, today } from "../tax/finance";
 import { catalogProviders, isInbox, markets } from "../connectors/providers";
 import { accounting } from "../connectors/journals";
-import { sheetConfig, readOrders } from "../connectors/order-sheet";
+import { authorizedSheet, readOrders } from "../connectors/order-sheet";
 import { exceptions, incidents, replenishment, suppliers, quality } from "./operations-review";
 import { carriers } from "./shipping.controller";
 import { postOrder, orderBooks, billingOptions } from "./order-books";
@@ -257,7 +257,7 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
           d.skus.map((s) => s.internalSku),
           connections,
         ),
-        sheet: finance && !!sheetConfig(org.id),
+        sheet: finance && !!authorizedSheet(org),
         channels,
         otif: supply.otif,
         alerts,
@@ -290,13 +290,16 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
     const parsed = z.object({ version: z.string(), action: command }).strict().safeParse(raw);
     check(parsed.success, "Check action fields, dates and reference");
     const a = parsed.data.action;
-    let sheetCsv = "";
+    let sheetCsv = "", grant = "";
     if (a.kind === "sheet") {
       const ctx = await this.context(u);
       check(
         ctx.finance && ctx.version === parsed.data.version,
         "Refresh and check finance permissions",
       );
+      const source = authorizedSheet(ctx.org);
+      check(source, "Configure a current spreadsheet grant for this workspace owner");
+      grant = sha256Hex(JSON.stringify(source));
       sheetCsv = await readOrders(u.activeOrganizationId);
     }
     return this.db.runTransaction(async () => {
@@ -315,6 +318,10 @@ export class OperationsController implements OnModuleInit, OnModuleDestroy {
         entry = make({ kind: "posting", ids });
       } else if (a.kind === "orders" || a.kind === "sheet") {
         check(finance, "Founder or CA required to import commercial terms");
+        if (a.kind === "sheet") {
+          const source = authorizedSheet(org);
+          check(source && grant === sha256Hex(JSON.stringify(source)), "Spreadsheet access changed. Retry the sync.");
+        }
         const id = randomUUID(),
           csv = a.kind === "orders" ? a.csv : sheetCsv,
           rows = intake(csv, d, u, id, a.kind === "sheet");

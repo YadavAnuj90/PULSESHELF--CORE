@@ -9,7 +9,7 @@ export const UploadPortalFileSchema = z.object({
   content: z.string().optional().default(""),
   sheetName: z.string().optional(),
   autoReconcile: z.enum(["true", "false"]).optional(),
-  columnMapping: z.union([z.string(), z.record(z.string())]).optional(),
+  columnMapping: z.union([z.string(), z.record(z.string(), z.string())]).optional(),
 });
 
 export const InboundEmailWebhookSchema = z.object({

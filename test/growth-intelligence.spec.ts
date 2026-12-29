@@ -1036,6 +1036,10 @@ describe("Growth intelligence, advertising and founder overview", () => {
       expect(await lookup(agencyAuth)).toHaveLength(1);
       const data=await load();
       expect(data.setup.revision).toBe(2);
+      const overview=(await req("get",route+"?view=overview",founderAuth).expect(200)).body;
+      expect(overview.setup).toBeNull();
+      expect(overview.profileSaved).toBe(true);
+      expect(overview.total).toEqual(data.total);
       expect((await load(agencyAuth)).setup).toBeNull();
       expect((await load(otherOrgAuth)).setup.revision).toBe(0);
       const ad=data.tasks.find((t:{area:string})=>t.area==="Ads");

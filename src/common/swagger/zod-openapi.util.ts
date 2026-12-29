@@ -10,7 +10,7 @@ import {
 } from "@nestjs/swagger";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
 import type { ZodTypeAny } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
+import { z } from "zod";
 
 function sanitizeOpenApiNode(node: unknown): unknown {
   if (Array.isArray(node)) {
@@ -71,10 +71,10 @@ function sanitizeOpenApiNode(node: unknown): unknown {
 }
 
 export function zodToOpenApi(schema: ZodTypeAny): SchemaObject {
-  const jsonSchema = zodToJsonSchema(schema, {
-    target: "openApi3",
-    $refStrategy: "none",
-    errorMessages: false,
+  const jsonSchema = z.toJSONSchema(schema, {
+    target: "openapi-3.0",
+    io: "input",
+    unrepresentable: "any",
   });
   return sanitizeOpenApiNode(jsonSchema) as SchemaObject;
 }
