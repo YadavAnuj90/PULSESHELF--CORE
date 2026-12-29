@@ -1,4 +1,4 @@
-import {CollectionStateModel,MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel,GrowthKeywordModel,GrowthRankObservationModel,GrowthPriceObservationModel,GrowthAdUploadModel,GrowthAdRecordModel,GrowthShelfActionModel,GrowthAdActionModel,GrowthManagedAdsConfigModel} from "./mongo.schemas"
+import {CollectionStateModel,MarketplaceRunModel,OperationsEventModel,CommerceEventModel,BenchmarkEventModel,PlatformEventModel,RevenueEventModel,SuccessEventModel,FinancialCheckModel,TicketModel,AiDecisionModel,GrowthKeywordModel,GrowthRankObservationModel,GrowthPriceObservationModel,GrowthAdUploadModel,GrowthAdRecordModel,GrowthAdPlanModel,GrowthPriceEventModel,GrowthShelfActionModel,GrowthAdActionModel,GrowthManagedAdsConfigModel} from "./mongo.schemas"
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
@@ -10,7 +10,7 @@ import {
   AuditLogModel,
   BankSettlementModel,
   BillingSequenceModel,
-  BriefLogModel,
+  BriefLogModel, WeeklyReportModel, GrowthDeskModel,
   ColumnMappingModel,
   ContactMessageModel,
   CreditNoteModel,
@@ -110,6 +110,8 @@ const EMPTY_DB: DatabaseSchema = {
   promoEvents: [],
   reconciliations: [],
   teamInvites: [],
+  weeklyReports: [],
+  growthDesk: [],
   briefLogs: [],
   subscriptionInvoices: [],
   billingSequences: [],
@@ -127,6 +129,8 @@ const EMPTY_DB: DatabaseSchema = {
   growthPriceObservations: [],
   growthAdUploads: [],
   growthAdRecords: [],
+  growthAdPlans: [],
+  growthPriceEvents: [],
   growthShelfActions: [],
   growthAdActions: [],
   growthManagedAdsConfigs: [],
@@ -162,6 +166,8 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   growthPriceObservations: GrowthPriceObservationModel,
   growthAdUploads: GrowthAdUploadModel,
   growthAdRecords: GrowthAdRecordModel,
+  growthAdPlans: GrowthAdPlanModel,
+  growthPriceEvents: GrowthPriceEventModel,
   growthShelfActions: GrowthShelfActionModel,
   growthAdActions: GrowthAdActionModel,
   growthManagedAdsConfigs: GrowthManagedAdsConfigModel,
@@ -176,6 +182,8 @@ const MODEL_MAP: Record<CollectionKey, Model<any>> = {
   promoEvents: PromoEventModel,
   reconciliations: ReconciliationModel,
   teamInvites: TeamInviteModel,
+  weeklyReports: WeeklyReportModel,
+  growthDesk: GrowthDeskModel,
   briefLogs: BriefLogModel,
   subscriptionInvoices: SubscriptionInvoiceModel,
   billingSequences: BillingSequenceModel,
@@ -376,6 +384,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       promoEvents: parsed.promoEvents ?? [],
       reconciliations: parsed.reconciliations ?? [],
       teamInvites: parsed.teamInvites ?? [],
+      weeklyReports: parsed.weeklyReports ?? [],
+      growthDesk: parsed.growthDesk ?? [],
       briefLogs: parsed.briefLogs ?? [],
       subscriptionInvoices: parsed.subscriptionInvoices ?? [],
       billingSequences: parsed.billingSequences ?? [],
@@ -394,6 +404,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       growthPriceObservations: parsed.growthPriceObservations ?? [],
       growthAdUploads: parsed.growthAdUploads ?? [],
       growthAdRecords: parsed.growthAdRecords ?? [],
+      growthAdPlans: parsed.growthAdPlans ?? [],
+      growthPriceEvents: parsed.growthPriceEvents ?? [],
       growthShelfActions: parsed.growthShelfActions ?? [],
       growthAdActions: parsed.growthAdActions ?? [],
       growthManagedAdsConfigs: parsed.growthManagedAdsConfigs ?? [],

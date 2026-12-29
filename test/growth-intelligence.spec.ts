@@ -327,7 +327,7 @@ describe("Growth intelligence, advertising and founder overview", () => {
       ];
 
       const pricing = computePricingDashboard({
-        observations: obs,
+        now:Date.parse("2026-12-20T10:30:00.000Z"),observations: obs,
         filters: {
           undercutThresholdPct: 8,
           maxAuthorizedDiscountPct: 20,
@@ -350,7 +350,7 @@ describe("Growth intelligence, advertising and founder overview", () => {
         },
       ]) {
         expect(
-          computePricingDashboard({ observations: [own, different] }).summary.undercutAlertsCount,
+          computePricingDashboard({now:Date.parse("2026-12-20T10:30:00.000Z"), observations: [own, different] }).summary.undercutAlertsCount,
         ).toBe(0);
       }
       const undercut = pricing.signals.find((s) => s.signalType === "COMPETITOR_UNDERCUT")!;
@@ -773,6 +773,74 @@ describe("Growth intelligence, advertising and founder overview", () => {
       await req("post", "/api/workspace/sandbox", founderAuth, { action: "clear" }).expect(200);
       expect((await req("get", ads)).body.kpis.totalSpendPaise).toBe(295025);
     });
+    it("filters ads, rechecks stock and serializes manual budget transfers across roles",async()=>{
+      const organizationId=(await req("get","/api/auth/me")).body.activeOrganization.id;
+      const at=new Date().toISOString();
+      await db.insertOne("pinCodeMonitors", {
+        id: "test-delhi-transfer",
+        organizationId,
+        platform: "Blinkit",
+        city: "Delhi",
+        pinCode: "110001",
+        darkStoreCode: "DEL01",
+        internalSku: "WINNER",
+        dailyRunRate: 10,
+        safetyStockDays: 1,
+        dailyAdSpendInr: 100,
+        enabled: true,
+        lastStatus: "IN_STOCK",
+        lastCheckedAt: at,
+        observationSource: "test",
+        createdAt: at,
+      });
+      const day=(i:number)=>new Date(Date.now()+19800000-i*86400000).toISOString().slice(0,10);
+      const report=[csv.split("\n")[0],...Array.from({length:7},(_,i)=>[
+        day(i+1)+",Blinkit,Delhi,Leak,G,Bad,LOSER,500,0,0,20,200",
+        day(i+1)+",Blinkit,Delhi,Success,H,Good,WINNER,500,5000,10,30,300"
+      ]).flat()].join("\n");
+      await upload(report).expect(200);
+      const query="?city=delhi&campaign=Leak&group=G&keyword=Bad";
+      const view=async()=>(await req("get",ads+query,opsAuth).expect(200)).body;
+      const result=await view();
+      expect(result.analysis.total).toMatchObject({days:7,spend:350000,sales:0,acos:null,roas:0});
+      expect(result.analysis.noSalesSpend).toBe(350000);
+      expect(result.kpis.blendedAcosPct).toBeNull();
+      for(const path of ["/performance.csv","/actions/export"]){
+        const data=(await req("get",ads+path+query,agencyAuth).expect(200)).text;
+        expect(data).toContain("LOSER");
+        expect(data).not.toContain("WINNER");
+        expect(data).not.toContain("Search");
+      }
+      await req("get",ads+"?dateFrom=2026-03-09&dateTo=2026-03-08").expect(400);
+      const {proof,sources,destinations}=result.planner;
+      expect(destinations).toHaveLength(1);
+      const command=(body:object,token=founderAuth)=>req("post",ads+"/budget",token,body);
+      const proposal={action:"propose",source:sources[0].id,destination:destinations[0].id,proof,amount:5000,note:"Move to higher returns"};
+      await command(proposal,agencyAuth).expect(403);
+      await command({...proposal,amount:10001}).expect(400);
+      const pair=await Promise.all([command(proposal),command(proposal)]);
+      expect(pair.map(r=>r.status).sort()).toEqual([200,409]);
+      const id=pair.find(r=>r.status===200)!.body.id;
+      const approve={action:"approve",id,revision:1};
+      await command(approve,otherOrgAuth).expect(404);
+      await command({...approve,action:"apply"}).expect(409);
+      await db.updateOne("pinCodeMonitors",{id:"test-delhi-transfer"},{lastStatus:"OOS"});
+      await command(approve).expect(409);
+      await command({...approve,action:"cancel"}).expect(200);
+      await db.updateOne("pinCodeMonitors",{id:"test-delhi-transfer"},{lastStatus:"IN_STOCK"});
+      const next=(await command(proposal,opsAuth).expect(200)).body.id;
+      await command({...approve,id:next},caAuth).expect(200);
+      await command({...approve,id:next}).expect(409);
+      await command({action:"apply",id:next,revision:2}).expect(200);
+      await command({action:"measure",id:next,revision:3}).expect(409);
+      const plan=(await view()).planner.items.find((i:{id:string})=>i.id===next);
+      expect(plan).toMatchObject({state:"Applied",ready:false,revision:3});
+      expect(plan.history).toHaveLength(3);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"load"}).expect(200);
+      expect((await req("get",ads)).body.planner.items).toHaveLength(0);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"clear"}).expect(200);
+      expect((await view()).planner.items).toHaveLength(2);
+    });
     it("records one action per PIN, enforces matched post-application evidence and isolates workspaces", async () => {
       const route = base + "/search-rank";
       const query = route + "?pin=560051&category=snacks";
@@ -827,6 +895,168 @@ describe("Growth intelligence, advertising and founder overview", () => {
       const again=await command({...create,proof:next.proof}).expect(201);
       await command({action:"dismiss",id:again.body.id,revision:1}).expect(201);
       expect((await read()).actions[0].status).toBe("DISMISSED");
+    });
+    it("saves scoped price matches and rules, previews margin, and verifies a newer price without storing costs", async () => {
+      const route=base+"/pricing";
+      const query=route+"?pin=411007";
+      const read=async(token=founderAuth)=>(await req("get",query,token).expect(200)).body;
+      const command=(body:object,token=founderAuth)=>req("post",route+"/decisions",token,body);
+      const own={platform:"Blinkit",city:"Pune",pinCode:"411007",brandName:"NutriPulse",isOwnBrand:true,productTitle:"Oats pack",skuCode:"KG",mrpInr:100,sellingPriceInr:95,packSizeValue:1,packSizeUnit:"kg",inStock:true,observedAt:new Date(Date.now()-10000).toISOString()};
+      const other={...own,isOwnBrand:false,brandName:"Other",skuCode:"GRAM",packSizeValue:500,packSizeUnit:"g",mrpInr:50,sellingPriceInr:40};
+      const feed=(rows:object[])=>req("post",base+"/ingest/partner-feed",founderAuth,{partnerName:"Test partner",priceObservations:rows});
+      await feed([own,other]).expect(200);
+      expect((await feed([own,other]).expect(200)).body.insertedPriceCount).toBe(0);
+      await feed([{...own,packSizeUnit:"ml"}]).expect(400);
+      await feed([{...own,packSizeUnit:undefined}]).expect(400);
+      const start=await read();
+      expect(start.parityMatrix[0].packLabel).toBe("1000g");
+      expect(start.parityMatrix[0].comparisons).toHaveLength(0);
+      const rival=start.listings.find((x:{own:boolean})=>!x.own);
+      const map={action:"map",scope:rival.scope,proof:rival.proof,sku:"KG"};
+      await command(map,agencyAuth).expect(403);
+      await command(map,otherOrgAuth).expect(404);
+      await command({...map,sku:"MISSING"}).expect(400);
+      await command(map,opsAuth).expect(200);
+      await command(map).expect(409);
+      const row=async()=> (await read()).parityMatrix[0];
+      const matched=await row();
+      expect(matched.comparisons[0]).toMatchObject({equivalent:8000,flagged:true});
+      const csv=await req("get",base+"/export?type=pricing&pin=411007&undercutPct=20&brand=Other").expect(200);
+      expect(csv.text).toContain("WITHIN_THRESHOLD");
+      expect(csv.text.trim().split("\n")).toHaveLength(2);
+      await req("get",query+"&undercutPct=NaN").expect(400);
+      const preview=await command({action:"preview",scope:matched.scope,proof:matched.proof,cap:10,cost:4000,feePct:5,marginPct:5,price:8900}).expect(200);
+      expect(preview.body.simulation.reason).toMatch(/floor/);
+      const rule={action:"rule",scope:matched.scope,proof:matched.proof,cap:15,undercut:17,floor:8700};
+      await command(rule,caAuth).expect(200);
+      const saved=await row();
+      expect(saved).toMatchObject({floor:8700,undercutFlagged:false});
+      const model={action:"preview",scope:saved.scope,proof:saved.proof,cost:3917,feePct:10,marginPct:25,price:9000};
+      expect((await command(model).expect(200)).body.simulation.contribution).toBe(4183);
+      const plan={...model,action:"plan",note:"Trial"};
+      await command({...plan,price:8600}).expect(400);
+      const results=await Promise.all([command(plan),command(plan,opsAuth)]);
+      expect(results.map(r=>r.status).sort()).toEqual([200,409]);
+      const verify={action:"measure",scope:saved.scope,proof:(await row()).proof};
+      await command(verify).expect(409);
+      await feed([{...own,sellingPriceInr:90,observedAt:new Date().toISOString()}]).expect(200);
+      await command(verify).expect(409);
+      await command({...verify,proof:(await row()).proof},caAuth).expect(200);
+      const decisions=(await read(agencyAuth)).parityMatrix[0].decisions;
+      expect(decisions[0]).toMatchObject({action:"measure",price:9000,matched:true,baseline:9500});
+      expect(decisions[1]).not.toHaveProperty("cost");
+      expect((await read(otherOrgAuth)).parityMatrix).toEqual([]);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"load"}).expect(200);
+      expect((await read()).parityMatrix).toEqual([]);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"clear"}).expect(200);
+      await command({...plan,proof:(await row()).proof}).expect(200);
+      await command({action:"cancel",scope:saved.scope,proof:(await row()).proof}).expect(200);
+      expect((await row()).decisions[0].action).toBe("cancel");
+    });
+
+    it("freezes completed IST weeks, tracks follow-ups, isolates roles and deduplicates simultaneous weekly delivery",async()=>{
+      const route="/api/notifications/weekly";
+      const read=async(token=founderAuth)=>(await req("get",route,token).expect(200)).body;
+      const edit=(body:object,token=founderAuth)=>req("post",route,token,body);
+      const dispatch=(token=founderAuth)=>req("post","/api/notifications/run-scheduled",token,{});
+      const org=(await req("get","/api/auth/me")).body.activeOrganization.id;
+      const {latest:from}=await read();
+      await req("get",route+"?from=2025-02-31").expect(400);
+      await req("get",route,agencyAuth).expect(403);
+      await req("get",route+".csv",agencyAuth).expect(403);
+      await dispatch(opsAuth).expect(403);
+      await req("post","/api/notifications/test-brief",opsAuth,{}).expect(403);
+      expect((await read(opsAuth)).delivery).toBeNull();
+      const save={action:"save",from};
+      const saves=await Promise.all([edit(save),edit(save,caAuth)]);
+      expect(saves.map(s=>s.status)).toEqual([201,201]);
+      expect(await db.count("weeklyReports",{organizationId:org,from})).toBe(1);
+      const {record}=await read();
+      expect(record.revision).toBe(1);
+      expect(record.report.week.from).toBe(from);
+      const update={action:"track",from,key:"data",revision:1,status:"Done",owner:"Supply team",due:from,note:""};
+      await edit(update).expect(400);
+      update.note="=SUM(1,2)";
+      await edit(update,otherOrgAuth).expect(404);
+      const pair=await Promise.all([edit(update,opsAuth),edit(update,caAuth)]);
+      expect(pair.map(r=>r.status).sort()).toEqual([201,409]);
+      expect((await read()).record.changes).toHaveLength(1);
+      const csv=(await req("get",route+".csv").expect(200)).text;
+      expect(csv).toContain("'=SUM");
+      expect(csv).toContain("Supply team");
+      await req("post","/api/notifications/run-scheduled",founderAuth,{from:"2000-01-03"}).expect(400);
+      await db.updateOne("organizations",{id:org},{mondayBriefEnabled:false});
+      expect((await dispatch()).body.dispatchedCount).toBe(0);
+      await db.updateOne("organizations",{id:org},{mondayBriefEnabled:true});
+      const results=await Promise.all([dispatch(),dispatch(caAuth)]);
+      expect(results.map(r=>r.body.dispatchedCount).sort()).toEqual([0,1]);
+      const sent=results.find(r=>r.body.dispatchedCount===1)!.body;
+      expect(sent).toMatchObject({simulatedCount:1,deliveredCount:0,failedCount:0});
+      expect(sent.logs[0].messageText).toContain("/growth/weekly?from="+from);
+      expect(sent.logs[0].messageText).not.toContain("Finance and orders");
+      const log=sent.logs[0];
+      for(let i=0;i<10;i++)await db.insertOne("briefLogs",{id:"extra-"+i,organizationId:org,channel:"email",recipient:"test@example.com",messageText:"Other alert",sentAt:new Date().toISOString(),status:"SENT_SIMULATED"});
+      expect((await dispatch()).body.skippedDuplicate).toBe(true);
+      expect((await read()).delivery.logs).toHaveLength(1);
+      expect((await read()).record.report).toEqual(record.report);
+      expect((await read(otherOrgAuth)).archive).toHaveLength(0);
+      await db.updateOne("briefLogs",{id:log.id,organizationId:org},{status:"FAILED"});
+      const retry=await dispatch();
+      expect(retry.body.logs[0].attempt).toBe(2);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"load"}).expect(200);
+      expect((await read()).archive).toHaveLength(0);
+      expect((await read()).delivery).toBeNull();
+      expect((await dispatch()).body.dispatchedCount).toBe(0);
+      await req("post","/api/notifications/test-brief",founderAuth,{}).expect(400);
+      await req("post","/api/workspace/sandbox",founderAuth,{action:"clear"}).expect(200);
+      expect((await read()).record.revision).toBe(2);
+    });
+
+    it("scopes saved views, setup, search, and versioned daily actions",async()=>{
+      const route=base+"/command";
+      const load=async(token=founderAuth)=>(await req("get",route,token).expect(200)).body;
+      const edit=(body:object,token=founderAuth)=>req("post",route,token,body);
+      await req("get",route+"?from=2025-02-30").expect(400);
+      const {body:view}=await edit({kind:"view",label:"My channel",platform:"Blinkit"}).expect(201);
+      expect((await load()).views[0].id).toBe(view.id);
+      expect((await load(caAuth)).views).toHaveLength(0);
+      await edit({kind:"forget",id:view.id},opsAuth).expect(404);
+      await edit({kind:"forget",id:view.id}).expect(201);
+      const profile={kind:"profile",category:"snacks",platforms:["Blinkit","Zepto"],city:"Delhi",pin:"110001",sku:"SETUP52",keywords:["fruit snack"],competitors:["Other"],revision:0};
+      await edit(profile,agencyAuth).expect(403);
+      await edit(profile).expect(400);
+      const csvText="internalSku,title,mrp,baseCogs,hsnCode,gstSlab,shelfLifeDays,supplyModel,blinkitId,zeptoId,instamartId\nSETUP52,Snack,399,118,21069099,18,365,OUTRIGHT,BL-521,ZP-521,IM-521";
+      await req("post","/api/skus/import",founderAuth,{csvText,fileName:"setup.csv"}).expect(201);
+      await edit(profile).expect(201);
+      await edit(profile).expect(409);
+      await edit({...profile,revision:1}).expect(201);
+      const lookup=async(token:string)=>(await req("get",base+"/search?q=SETUP52",token).expect(200)).body.results;
+      expect((await lookup(founderAuth)).some((r:{href:string})=>r.href.includes("/availability"))).toBe(true);
+      expect(await lookup(otherOrgAuth)).toHaveLength(0);
+      expect(await lookup(agencyAuth)).toHaveLength(1);
+      const data=await load();
+      expect(data.setup.revision).toBe(2);
+      expect((await load(agencyAuth)).setup).toBeNull();
+      expect((await load(otherOrgAuth)).setup.revision).toBe(0);
+      const ad=data.tasks.find((t:{area:string})=>t.area==="Ads");
+      expect(ad).toBeDefined();
+      const task={kind:"task",key:ad.key,revision:0,action:"Assign",owner:data.members[0].id,due:data.today};
+      await edit(task,agencyAuth).expect(403);
+      await edit(task,otherOrgAuth).expect(404);
+      await edit({...task,owner:"unknown"}).expect(400);
+      const race=await Promise.all([edit(task),edit(task,opsAuth)]);
+      expect(race.map(r=>r.status).sort()).toEqual([201,409]);
+      const done={...task,action:"Resolve",revision:1,note:"Paused campaign",after:0};
+      await edit(done).expect(400);
+      await edit({...done,evidence:"ad log 42"}).expect(201);
+      const row=async()=> (await load()).tasks.find((t:{key:string})=>t.key===ad.key);
+      expect((await row()).changes[1].delta).toBe(ad.impact);
+      expect(JSON.stringify(await load(agencyAuth))).not.toContain("ad log 42");
+      await edit({...task,revision:2,action:"Reopen"}).expect(201);
+      await edit({...task,revision:3,action:"Snooze",until:"2099-01-01"}).expect(201);
+      expect((await row()).status).toBe("Snoozed");
+      await edit({...task,revision:4,action:"Dismiss",note:"Duplicate"}).expect(201);
+      expect((await row()).status).toBe("Dismissed");
     });
   });
 });

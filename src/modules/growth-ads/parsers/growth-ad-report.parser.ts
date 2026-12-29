@@ -160,18 +160,17 @@ export function computeAdLineHash(params: {
   normalizedKeyword: string;
   skuCode: string;
 }): string {
-  return sha256Hex(
-    [
-      params.organizationId,
-      params.platform,
-      params.date,
-      params.city.trim().toLowerCase(),
-      params.campaignName.trim().toLowerCase(),
-      params.adGroupName.trim().toLowerCase(),
-      params.normalizedKeyword,
-      params.skuCode.trim().toUpperCase(),
-    ].join("|"),
-  );
+  const parts = [
+    params.organizationId,
+    params.platform,
+    params.date,
+    params.city.trim().toLowerCase(),
+    params.campaignName.trim().toLowerCase(),
+    params.adGroupName.trim().toLowerCase(),
+    params.normalizedKeyword,
+    params.skuCode.trim().toUpperCase(),
+  ];
+  return sha256Hex(parts.some((s) => s.includes("|")) ? JSON.stringify(parts) : parts.join("|"));
 }
 
 export function buildAdPerformanceRecord(params: {
@@ -228,19 +227,10 @@ export function buildAdPerformanceRecord(params: {
     }
   }
 
-  const effectiveDirect =
-    directSalesPaise === 0 && indirectSalesPaise === 0 && totalSalesPaise > 0
-      ? totalSalesPaise
-      : directSalesPaise;
-
   const ctr = impressions > 0 ? Math.round((clicks / impressions) * 10000) / 100 : 0;
-  const roas = spendPaise > 0 ? Math.round((totalSalesPaise / spendPaise) * 100) / 100 : 0;
+  const roas = spendPaise > 0 ? Math.round((totalSalesPaise / spendPaise) * 100) / 100 : null;
   const acos =
-    totalSalesPaise > 0
-      ? Math.round((spendPaise / totalSalesPaise) * 10000) / 100
-      : spendPaise > 0
-        ? 999.9
-        : 0;
+    totalSalesPaise > 0 ? Math.round((spendPaise / totalSalesPaise) * 10000) / 100 : null;
   const cpcPaise = clicks > 0 ? safe(Math.round(spendPaise / clicks)) : 0;
   const orders = Math.max(0, Math.round(params.orders));
   const dailyBudgetPaise = safe(Math.max(0, Math.round(params.dailyBudgetPaise ?? 0)));
@@ -275,7 +265,10 @@ export function buildAdPerformanceRecord(params: {
     clicks,
     ctr,
     spendPaise,
-    directSalesPaise: effectiveDirect,
+    directSalesPaise,
+    attributionKnown: directSalesPaise + indirectSalesPaise === totalSalesPaise,
+    impressionsKnown: true,
+    clicksKnown: true,
     indirectSalesPaise,
     totalSalesPaise,
     roas,
@@ -435,6 +428,7 @@ export async function parseQuickCommerceAdReport(params: {
         "direct_attributed_sales",
         "indirect_sales",
         "indirect_sales_inr",
+        "indirect_revenue",
         "halo_sales",
         "assisted_gmv",
         "indirect_gmv",
@@ -463,34 +457,32 @@ export async function parseQuickCommerceAdReport(params: {
     const skuCode = pickCol(raw, skuAliases);
     const productTitle = pickCol(raw, ["product_title", "product_name", "sku_title", "item_name"]);
 
+    const impressionsKnown = !!pickCol(raw, ["impressions", "views", "ad_impressions", "imps"]);
+    const clicksKnown = !!pickCol(raw, ["clicks", "taps", "ad_clicks"]);
     const impressions = cleanNum(
       pickCol(raw, ["impressions", "views", "ad_impressions", "imps"]),
       "impressions",
     );
     const clicks = cleanNum(pickCol(raw, ["clicks", "taps", "ad_clicks"]), "clicks");
     const spendInr = cleanNum(pickCol(raw, spendAliases), "spend", false);
-    const directInr = cleanNum(
-      pickCol(raw, [
-        "direct_sales",
-        "direct_sales_inr",
-        "direct_revenue",
-        "direct_gmv",
-        "direct_attributed_sales",
-      ]),
+    const directInrRaw = pickCol(raw, [
       "direct_sales",
-    );
-    const indirectInr = cleanNum(
-      pickCol(raw, [
-        "indirect_sales",
-        "indirect_sales_inr",
-        "indirect_revenue",
-        "halo_sales",
-        "assisted_gmv",
-        "indirect_gmv",
-        "indirect_attributed_sales",
-      ]),
+      "direct_sales_inr",
+      "direct_revenue",
+      "direct_gmv",
+      "direct_attributed_sales",
+    ]);
+    const directInr = cleanNum(directInrRaw, "direct_sales");
+    const indirectInrRaw = pickCol(raw, [
       "indirect_sales",
-    );
+      "indirect_sales_inr",
+      "indirect_revenue",
+      "halo_sales",
+      "assisted_gmv",
+      "indirect_gmv",
+      "indirect_attributed_sales",
+    ]);
+    const indirectInr = cleanNum(indirectInrRaw, "indirect_sales");
     const totalInrRaw = pickCol(raw, [
       "total_sales",
       "total_sales_inr",
@@ -504,8 +496,8 @@ export async function parseQuickCommerceAdReport(params: {
     if (
       totalInrRaw &&
       (paisa(totalInr) < paisa(directInr) + paisa(indirectInr) ||
-        (indirectInr > 0 &&
-          directInr > 0 &&
+        (indirectInrRaw &&
+          directInrRaw &&
           paisa(totalInr) !== paisa(directInr) + paisa(indirectInr)))
     )
       throw new BadRequestException(
@@ -520,6 +512,13 @@ export async function parseQuickCommerceAdReport(params: {
       "daily_budget",
     );
 
+    if (
+      ![impressions, clicks, orders].every(Number.isSafeInteger) ||
+      (clicksKnown && impressionsKnown && clicks > impressions)
+    )
+      throw new BadRequestException(
+        "Check whole impressions, clicks and orders on row " + (idx + 2),
+      );
     const record = buildAdPerformanceRecord({
       organizationId: params.organizationId,
       fileHash,
@@ -535,7 +534,10 @@ export async function parseQuickCommerceAdReport(params: {
       impressions,
       clicks,
       spendPaise: paisa(spendInr),
-      directSalesPaise: paisa(directInr),
+      directSalesPaise:
+        totalInrRaw && !directInrRaw && indirectInrRaw
+          ? paisa(totalInr) - paisa(indirectInr)
+          : paisa(directInr),
       indirectSalesPaise: paisa(indirectInr),
       totalSalesPaise: totalInr > 0 ? paisa(totalInr) : undefined,
       orders,
@@ -543,6 +545,12 @@ export async function parseQuickCommerceAdReport(params: {
       nowIso,
     });
 
+    if (record.date > new Date(Date.now() + 19800000).toISOString().slice(0, 10))
+      throw new BadRequestException("Future ad report date on row " + (idx + 2));
+    record.attributionKnown = !!directInrRaw || !!indirectInrRaw;
+    record.impressionsKnown = impressionsKnown;
+    record.clicksKnown = clicksKnown;
+    if (!record.attributionKnown) record.directSalesPaise = 0;
     const prev = byLineHash.get(record.lineHash);
     if (
       prev &&
@@ -555,6 +563,10 @@ export async function parseQuickCommerceAdReport(params: {
           "indirectSalesPaise",
           "orders",
           "dailyBudgetPaise",
+          "attributionKnown",
+          "totalSalesPaise",
+          "impressionsKnown",
+          "clicksKnown",
         ] as const
       ).some((k) => prev[k] !== record[k])
     ) {

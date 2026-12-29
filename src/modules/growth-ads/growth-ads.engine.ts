@@ -21,6 +21,7 @@ export interface StockAvailabilitySignal {
   platform: GrowthAdPlatform;
   city: string;
   skuCode: string;
+  limited?: boolean;
   totalLocations: number;
   oosLocations: number;
   oosSharePct: number;
@@ -106,14 +107,14 @@ interface AggregatedTarget {
 function aggregateTargets(records: GrowthAdPerformanceRecord[]): AggregatedTarget[] {
   const map = new Map<string, AggregatedTarget>();
   for (const r of records) {
-    const key = [
+    const key = JSON.stringify([
       r.platform,
       r.city.toLowerCase(),
       r.campaignName.toLowerCase(),
       r.adGroupName.toLowerCase(),
       r.normalizedKeyword,
       r.skuCode.toUpperCase(),
-    ].join("|");
+    ]);
     let agg = map.get(key);
     if (!agg) {
       agg = {
@@ -148,13 +149,13 @@ function aggregateTargets(records: GrowthAdPerformanceRecord[]): AggregatedTarge
     agg.orders += r.orders;
     if (r.date >= agg.latestDate) {
       agg.latestDate = r.date;
-      if (r.dailyBudgetPaise > 0) agg.latestDailyBudgetPaise = r.dailyBudgetPaise;
+      agg.latestDailyBudgetPaise = r.dailyBudgetPaise;
     }
   }
   return [...map.values()];
 }
 
-function resolveStockSignal(
+export function resolveStockSignal(
   stockSignals: StockAvailabilitySignal[],
   platform: GrowthAdPlatform,
   city: string,
@@ -188,6 +189,7 @@ function resolveStockSignal(
     platform,
     city,
     skuCode: skuNorm,
+    limited: matching.some((m) => m.limited),
     totalLocations,
     oosLocations,
     oosSharePct,
@@ -195,7 +197,7 @@ function resolveStockSignal(
   };
 }
 
-function resolveShelfSignal(
+export function resolveShelfSignal(
   shelfSignals: ShelfCompetitiveSignal[],
   platform: GrowthAdPlatform,
   city: string,
@@ -212,9 +214,16 @@ function resolveShelfSignal(
       s.normalizedKeyword === normalizedKeyword,
   );
   const first = matches[0];
-  if (!first || matches.some(s => s.organicRank !== first.organicRank ||
-    s.competitorSponsoredCount !== first.competitorSponsoredCount ||
-    s.rankDropTriggered !== first.rankDropTriggered)) return undefined;
+  if (
+    !first ||
+    matches.some(
+      (s) =>
+        s.organicRank !== first.organicRank ||
+        s.competitorSponsoredCount !== first.competitorSponsoredCount ||
+        s.rankDropTriggered !== first.rankDropTriggered,
+    )
+  )
+    return undefined;
   return first;
 }
 
@@ -228,11 +237,34 @@ export function generateAdRoasRecommendations(params: {
   shelfSignals: ShelfCompetitiveSignal[];
   existingActions: GrowthAdActionRecord[];
   nowIso?: string;
+  freshness?: Record<string, number>;
+  allowGrowth?: boolean;
+  dailyHeadroomPaise?: number;
 }): GrowthAdActionRecord[] {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const targetRoas = params.targetRoas > 0 ? params.targetRoas : 4.0;
   const existingByKey = new Map(params.existingActions.map((a) => [a.actionKey, a]));
-  const targets = aggregateTargets(params.records);
+  // A target uses its most recent 30 calendar days, never a lifetime average.
+  const today = new Date(Date.parse(nowIso) + 19800000).toISOString().slice(0, 10);
+  const rows = params.records.filter((r) => r.date <= today);
+  const latest = new Map<string, string>();
+  const targetKey = (r: GrowthAdPerformanceRecord) =>
+    JSON.stringify([
+      r.platform,
+      r.city.toLowerCase(),
+      r.campaignName.toLowerCase(),
+      r.adGroupName.toLowerCase(),
+      r.normalizedKeyword,
+      r.skuCode,
+    ]);
+  for (const r of rows) {
+    const k = targetKey(r);
+    if ((latest.get(k) ?? "") < r.date) latest.set(k, r.date);
+  }
+  const targets = aggregateTargets(
+    rows.filter((r) => Date.parse(latest.get(targetKey(r))!) - Date.parse(r.date) < 30 * 86400000),
+  );
+  let context: Partial<GrowthAdActionRecord> = {};
   const generated: GrowthAdActionRecord[] = [];
 
   type DraftInput = Omit<
@@ -241,17 +273,18 @@ export function generateAdRoasRecommendations(params: {
   > & { normalizedKeywordTarget: string };
 
   const pushDraft = (draft: DraftInput) => {
+    const parts = [
+      params.organizationId,
+      draft.actionType,
+      draft.platform,
+      draft.city.toLowerCase(),
+      draft.campaignName.toLowerCase(),
+      draft.adGroupName.toLowerCase(),
+      draft.normalizedKeywordTarget,
+      draft.skuCode.toUpperCase(),
+    ];
     const actionKey = sha256Hex(
-      [
-        params.organizationId,
-        draft.actionType,
-        draft.platform,
-        draft.city.toLowerCase(),
-        draft.campaignName.toLowerCase(),
-        draft.adGroupName.toLowerCase(),
-        draft.normalizedKeywordTarget,
-        draft.skuCode.toUpperCase(),
-      ].join("|"),
+      parts.some((x) => x.includes("|")) ? JSON.stringify(parts) : parts.join("|"),
     );
     const prev = existingByKey.get(actionKey);
     if (prev && prev.status !== "OPEN") {
@@ -266,6 +299,8 @@ export function generateAdRoasRecommendations(params: {
       actionKey,
       status: prev?.status ?? "OPEN",
       ...cleanDraft,
+      ...context,
+      history: prev?.history ?? [],
       ...(prev?.decisionNote ? { decisionNote: prev.decisionNote } : {}),
       ...(prev?.decidedByUserId ? { decidedByUserId: prev.decidedByUserId } : {}),
       ...(prev?.decidedByEmail ? { decidedByEmail: prev.decidedByEmail } : {}),
@@ -284,9 +319,17 @@ export function generateAdRoasRecommendations(params: {
     const currentRoas =
       t.spendPaise > 0 ? Math.round((t.totalSalesPaise / t.spendPaise) * 100) / 100 : 0;
     const currentAcos =
-      t.totalSalesPaise > 0 ? Math.round((t.spendPaise / t.totalSalesPaise) * 10000) / 100 : 999.9;
+      t.totalSalesPaise > 0 ? Math.round((t.spendPaise / t.totalSalesPaise) * 10000) / 100 : 0;
     const confidence = classifyAdDataConfidence(daysCount, t.clicks);
     const stock = resolveStockSignal(params.stockSignals, t.platform, t.city, t.skuCode);
+    context = {
+      reportFrom: [...t.dates].sort()[0],
+      reportTo: t.latestDate,
+      stockKnown: stock.totalLocations > 0,
+    };
+    const fresh =
+      Date.parse(nowIso) - Date.parse(t.latestDate + "T00:00:00+05:30") <=
+      (params.freshness?.[t.platform] ?? 2880) * 60000;
     const margin = params.marginBySku.get(t.skuCode.toUpperCase());
     const breakevenAcosPct = margin?.breakevenAcosPct ?? null;
     const shelf = resolveShelfSignal(
@@ -327,7 +370,7 @@ export function generateAdRoasRecommendations(params: {
         dailyBurnSavedPaise,
         estimatedMonthlyImpactPaise,
         currentRoas,
-        currentAcos,
+        currentAcos: t.totalSalesPaise > 0 ? currentAcos : null,
         breakevenAcosPct,
         oosSharePct: stock.oosSharePct,
         inStockSharePct: stock.inStockSharePct,
@@ -347,6 +390,7 @@ export function generateAdRoasRecommendations(params: {
     const zeroOrderBleed = t.orders === 0 && t.totalSalesPaise === 0 && t.spendPaise >= 100_000;
     const exceedsBreakeven =
       breakevenAcosPct !== null &&
+      t.totalSalesPaise > 0 &&
       breakevenAcosPct >= 0 &&
       currentAcos > breakevenAcosPct + 2 &&
       avgDailySpendPaise >= 20_000;
@@ -380,7 +424,7 @@ export function generateAdRoasRecommendations(params: {
         city: t.city,
         campaignName: t.campaignName,
         adGroupName: t.adGroupName,
-        keyword: t.keyword || t.skuCode,
+        keyword: t.keyword,
         skuCode: t.skuCode,
         headline: `Cut "${t.keyword || t.skuCode}" bid by ${cutPct}% on ${t.platform} (${zeroOrderBleed ? "0 orders" : `${currentAcos.toFixed(1)}% ACOS`})`,
         recommendedConsoleStep: `Lower keyword "${t.keyword || t.skuCode}" CPC bid by ${cutPct}% and cap daily budget to ₹${fmtInrFromPaise(recommendedDailyBudgetPaise)} in "${t.campaignName}".`,
@@ -390,7 +434,7 @@ export function generateAdRoasRecommendations(params: {
         dailyBurnSavedPaise,
         estimatedMonthlyImpactPaise,
         currentRoas,
-        currentAcos,
+        currentAcos: t.totalSalesPaise > 0 ? currentAcos : null,
         breakevenAcosPct,
         oosSharePct: stock.oosSharePct,
         inStockSharePct: stock.inStockSharePct,
@@ -410,15 +454,25 @@ export function generateAdRoasRecommendations(params: {
     const holdsRank1Uncontested = shelf?.organicRank === 1 && shelf.competitorSponsoredCount === 0;
     // 3. SCALE_WINNER: ROAS > targetRoas AND In-Stock >= 85% AND budget-capped
     const budgetBase = t.latestDailyBudgetPaise > 0 ? t.latestDailyBudgetPaise : 0;
-    const isBudgetCapped =
-      (budgetBase > 0 && avgDailySpendPaise >= Math.round(budgetBase * 0.85)) ||
-      (budgetBase === 0 && currentRoas >= targetRoas * 1.25 && t.orders >= 10);
-
+    const isBudgetCapped = budgetBase > 0 && avgDailySpendPaise >= Math.round(budgetBase * 0.85);
+    const canGrow =
+      params.allowGrowth !== false &&
+      fresh &&
+      daysCount >= 3 &&
+      t.orders >= 3 &&
+      t.city !== "Pan-India" &&
+      stock.totalLocations > 0 &&
+      !stock.limited &&
+      stock.oosLocations === 0 &&
+      currentRoas * 0.82 > Math.max(1, targetRoas) &&
+      (margin?.preAdMarginRatio == null || currentRoas * 0.82 * margin.preAdMarginRatio > 1);
     if (
+      canGrow &&
       !(branded && holdsRank1Uncontested) &&
       currentRoas > targetRoas &&
       stock.inStockSharePct >= 85 &&
       stock.oosSharePct < 15 &&
+      (params.dailyHeadroomPaise ?? Infinity) >= Math.round(avgDailySpendPaise * 0.3) &&
       isBudgetCapped &&
       !exceedsBreakeven
     ) {
@@ -431,11 +485,10 @@ export function generateAdRoasRecommendations(params: {
         Math.round(addedDailySpendPaise * currentRoas * 0.82),
       );
       const netDailyGainPaise = safe(
-        Math.max(addedDailySpendPaise, incrementalDailySalesPaise - addedDailySpendPaise),
+        Math.max(0, incrementalDailySalesPaise - addedDailySpendPaise),
       );
       const estimatedMonthlyImpactPaise = safe(netDailyGainPaise * 30);
-      const utilPct =
-        budgetBase > 0 ? Math.min(100, Math.round((avgDailySpendPaise / budgetBase) * 100)) : 95;
+      const utilPct = Math.round((avgDailySpendPaise / budgetBase) * 100);
       const explanation = `Campaign "${t.campaignName}" delivers ${currentRoas.toFixed(2)}x ROAS (> ${targetRoas.toFixed(2)}x target) with ${stock.inStockSharePct}% dark-store stock health and ${utilPct}% daily budget utilization. Raising budget +${scalePct}% (+₹${fmtInrFromPaise(addedDailySpendPaise)}/day × ${currentRoas.toFixed(2)}x × 0.82 marginal decay - ad cost) × 30d yields +₹${fmtInrFromPaise(estimatedMonthlyImpactPaise)}/mo net attributed revenue lift.`;
 
       pushDraft({
@@ -455,7 +508,7 @@ export function generateAdRoasRecommendations(params: {
         dailyBurnSavedPaise: 0,
         estimatedMonthlyImpactPaise,
         currentRoas,
-        currentAcos,
+        currentAcos: t.totalSalesPaise > 0 ? currentAcos : null,
         breakevenAcosPct,
         oosSharePct: stock.oosSharePct,
         inStockSharePct: stock.inStockSharePct,
@@ -473,22 +526,26 @@ export function generateAdRoasRecommendations(params: {
 
     // 4. DEFEND_SHELF_RANK: Hero keyword organic rank slipped below #3 while competitor bids heavily
     if (
+      canGrow &&
+      (params.dailyHeadroomPaise ?? Infinity) >= Math.round(avgDailySpendPaise * 0.2) &&
       shelf &&
-      (shelf.organicRank === null || shelf.organicRank > 3) &&
+      shelf.rankDropTriggered &&
+      shelf.organicRank !== null &&
+      shelf.organicRank > 3 &&
       shelf.competitorSponsoredCount >= 1 &&
       stock.totalLocations > 0 &&
       stock.oosSharePct < 25
     ) {
-      const addedDailySpendPaise = safe(Math.max(35_000, Math.round(avgDailySpendPaise * 0.3)));
+      const addedDailySpendPaise = safe(Math.round(avgDailySpendPaise * 0.2));
       const recommendedDailyBudgetPaise = safe(
         Math.max(budgetBase, avgDailySpendPaise) + addedDailySpendPaise,
       );
-      const effectiveDefenseRoas = Math.max(2.6, Math.min(4.8, currentRoas || targetRoas));
+      const effectiveDefenseRoas = currentRoas * 0.82;
       const incrementalDailySalesPaise = safe(
         Math.round(addedDailySpendPaise * effectiveDefenseRoas),
       );
       const estimatedMonthlyImpactPaise = safe(
-        Math.max(25_000, incrementalDailySalesPaise - addedDailySpendPaise) * 30,
+        Math.max(0, incrementalDailySalesPaise - addedDailySpendPaise) * 30,
       );
       const orgLabel = shelf.organicRank !== null ? `#${shelf.organicRank}` : "Out of Top 20";
       const explanation = `Hero keyword "${t.keyword}" slipped to organic ${orgLabel} (below #3 Fold-1 anchor) on ${t.platform} ${t.city} while ${shelf.competitorSponsoredCount} competitor(s) bid in top sponsored slots. Deploying +₹${fmtInrFromPaise(addedDailySpendPaise)}/day sponsored defense (+25% bid) at ${effectiveDefenseRoas.toFixed(2)}x defense ROAS protects ₹${fmtInrFromPaise(estimatedMonthlyImpactPaise)}/mo in net shelf revenue.`;
@@ -510,7 +567,7 @@ export function generateAdRoasRecommendations(params: {
         dailyBurnSavedPaise: 0,
         estimatedMonthlyImpactPaise,
         currentRoas,
-        currentAcos,
+        currentAcos: t.totalSalesPaise > 0 ? currentAcos : null,
         breakevenAcosPct,
         oosSharePct: stock.oosSharePct,
         inStockSharePct: stock.inStockSharePct,
@@ -526,7 +583,7 @@ export function generateAdRoasRecommendations(params: {
     }
 
     // 5. TRIM_CANNIBALIZATION: Branded keyword where brand already holds #1 organic rank with minimal competitor pressure
-    if (branded && holdsRank1Uncontested && avgDailySpendPaise >= 40_000) {
+    if (fresh && branded && holdsRank1Uncontested && avgDailySpendPaise >= 40_000) {
       const trimPct = 50;
       const dailyBurnSavedPaise = safe(Math.round(avgDailySpendPaise * 0.5));
       const recommendedDailyBudgetPaise = safe(
@@ -552,7 +609,7 @@ export function generateAdRoasRecommendations(params: {
         dailyBurnSavedPaise,
         estimatedMonthlyImpactPaise,
         currentRoas,
-        currentAcos,
+        currentAcos: t.totalSalesPaise > 0 ? currentAcos : null,
         breakevenAcosPct,
         oosSharePct: stock.oosSharePct,
         inStockSharePct: stock.inStockSharePct,
@@ -626,7 +683,7 @@ export function buildAdConsoleActionSheetCsv(
         String(a.recommendedBidDeltaPct),
         (a.dailyBurnSavedPaise / 100).toFixed(2),
         (a.estimatedMonthlyImpactPaise / 100).toFixed(2),
-        a.oosSharePct.toFixed(1),
+        a.stockKnown ? a.oosSharePct.toFixed(1) : "",
         a.recommendedConsoleStep,
         a.exactFormulaExplanation,
       ]
@@ -646,15 +703,16 @@ export interface ManagedAdsMonthlySummary {
   directSalesPaise: number;
   indirectSalesPaise: number;
   totalAttributedSalesPaise: number;
-  blendedRoas: number;
-  blendedAcosPct: number;
+  blendedRoas: number | null;
+  unsplitSalesPaise: number;
+  blendedAcosPct: number | null;
   calculatedManagementFeePaise: number;
   salesLessSpendAndFeesPaise: number;
   channelBreakdown: Array<{
     platform: GrowthAdPlatform;
     spendPaise: number;
     totalSalesPaise: number;
-    roas: number;
+    roas: number | null;
     orders: number;
   }>;
 }
@@ -680,8 +738,10 @@ export function computeManagedAdsMonthlySummary(params: {
 
   for (const r of monthRecords) {
     totalAuthorizedAdSpendPaise = safe(totalAuthorizedAdSpendPaise + r.spendPaise);
-    directSalesPaise = safe(directSalesPaise + r.directSalesPaise);
-    indirectSalesPaise = safe(indirectSalesPaise + r.indirectSalesPaise);
+    if (r.attributionKnown) {
+      directSalesPaise = safe(directSalesPaise + r.directSalesPaise);
+      indirectSalesPaise = safe(indirectSalesPaise + r.indirectSalesPaise);
+    }
     totalAttributedSalesPaise = safe(totalAttributedSalesPaise + r.totalSalesPaise);
 
     const p = byPlatform.get(r.platform) ?? { spendPaise: 0, totalSalesPaise: 0, orders: 0 };
@@ -694,11 +754,11 @@ export function computeManagedAdsMonthlySummary(params: {
   const blendedRoas =
     totalAuthorizedAdSpendPaise > 0
       ? Math.round((totalAttributedSalesPaise / totalAuthorizedAdSpendPaise) * 100) / 100
-      : 0;
+      : null;
   const blendedAcosPct =
     totalAttributedSalesPaise > 0
       ? Math.round((totalAuthorizedAdSpendPaise / totalAttributedSalesPaise) * 10000) / 100
-      : 0;
+      : null;
 
   // Recommendations are forecasts. They cannot establish incremental lift or realized savings.
   const calculatedManagementFeePaise = params.config.enabled
@@ -723,7 +783,7 @@ export function computeManagedAdsMonthlySummary(params: {
         platform,
         spendPaise: b.spendPaise,
         totalSalesPaise: b.totalSalesPaise,
-        roas: b.spendPaise > 0 ? Math.round((b.totalSalesPaise / b.spendPaise) * 100) / 100 : 0,
+        roas: b.spendPaise > 0 ? Math.round((b.totalSalesPaise / b.spendPaise) * 100) / 100 : null,
         orders: b.orders,
       };
     });
@@ -736,6 +796,7 @@ export function computeManagedAdsMonthlySummary(params: {
     budgetUtilizationPct,
     directSalesPaise,
     indirectSalesPaise,
+    unsplitSalesPaise: totalAttributedSalesPaise - directSalesPaise - indirectSalesPaise,
     totalAttributedSalesPaise,
     blendedRoas,
     blendedAcosPct,
@@ -759,14 +820,18 @@ export function buildManagedAdsClientCsv(
     ["Total Authorized Ad Spend (INR)", (summary.totalAuthorizedAdSpendPaise / 100).toFixed(2)],
     ["Budget Utilization %", `${summary.budgetUtilizationPct.toFixed(1)}%`],
     ["Direct Attributed Sales (INR)", (summary.directSalesPaise / 100).toFixed(2)],
+    ["Sales without attribution split (INR)", (summary.unsplitSalesPaise / 100).toFixed(2)],
     ["Indirect / Halo Sales (INR)", (summary.indirectSalesPaise / 100).toFixed(2)],
     ["Total Attributed Sales (INR)", (summary.totalAttributedSalesPaise / 100).toFixed(2)],
     [
       "Attributed sales less spend and fee (INR)",
       (summary.salesLessSpendAndFeesPaise / 100).toFixed(2),
     ],
-    ["Blended ROAS", `${summary.blendedRoas.toFixed(2)}x`],
-    ["Blended ACOS %", `${summary.blendedAcosPct.toFixed(2)}%`],
+    ["Blended ROAS", summary.blendedRoas == null ? "N/A" : `${summary.blendedRoas.toFixed(2)}x`],
+    [
+      "Blended ACOS %",
+      summary.blendedAcosPct == null ? "N/A" : `${summary.blendedAcosPct.toFixed(2)}%`,
+    ],
     ["Calculated Management Fee (INR)", (summary.calculatedManagementFeePaise / 100).toFixed(2)],
   ];
 
@@ -783,7 +848,7 @@ export function buildManagedAdsClientCsv(
         c.platform,
         (c.spendPaise / 100).toFixed(2),
         (c.totalSalesPaise / 100).toFixed(2),
-        `${c.roas.toFixed(2)}x`,
+        c.roas == null ? "N/A" : `${c.roas.toFixed(2)}x`,
         String(c.orders),
       ]
         .map((v) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`)
@@ -836,13 +901,13 @@ export async function buildManagedAdsClientPdf(
       ],
       [
         "Blended ROAS / ACOS",
-        `${summary.blendedRoas.toFixed(2)}x`,
-        `ACOS ${summary.blendedAcosPct.toFixed(1)}% · Total Sales Rs. ${fmtInrFromPaise(summary.totalAttributedSalesPaise)}`,
+        summary.blendedRoas == null ? "N/A" : `${summary.blendedRoas.toFixed(2)}x`,
+        `ACOS ${summary.blendedAcosPct == null ? "N/A" : summary.blendedAcosPct.toFixed(1) + "%"} · Total Sales Rs. ${fmtInrFromPaise(summary.totalAttributedSalesPaise)}`,
       ],
       [
         "Sales less spend and fee",
         `Rs. ${fmtInrFromPaise(summary.salesLessSpendAndFeesPaise)}`,
-        `Direct Rs. ${fmtInrFromPaise(summary.directSalesPaise)} + Halo Rs. ${fmtInrFromPaise(summary.indirectSalesPaise)}`,
+        `Direct Rs. ${fmtInrFromPaise(summary.directSalesPaise)} + Halo Rs. ${fmtInrFromPaise(summary.indirectSalesPaise)} + Unsplit Rs. ${fmtInrFromPaise(summary.unsplitSalesPaise)}`,
       ],
       [
         `Managed Fee (${summary.config.feePercentage}%)`,
@@ -913,7 +978,7 @@ export async function buildManagedAdsClientPdf(
         doc
           .fillColor("#047857")
           .font("Helvetica-Bold")
-          .text(`${ch.roas.toFixed(2)}x`, 430, y + 7);
+          .text(ch.roas == null ? "N/A" : `${ch.roas.toFixed(2)}x`, 430, y + 7);
         doc
           .fillColor("#0F172A")
           .font("Helvetica")

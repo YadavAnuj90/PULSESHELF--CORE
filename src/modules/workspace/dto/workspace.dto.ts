@@ -31,7 +31,7 @@ export const ToleranceRulesSchema = z
 
 export const UpdateWorkspaceSettingsSchema = z.object({
   cogsHiddenForAgency: z.boolean().optional(),
-  whatsappNumber: z.string().trim().optional(),
+  whatsappNumber: z.string().trim().refine(s=>!s||(/^\+?[\d ()-]+$/.test(s)&&/^\d{10,15}$/.test(s.replace(/\D/g,""))),"Enter a WhatsApp number with 10 to 15 digits, or leave it blank for owner email.").optional(),
   mondayBriefEnabled: z.boolean().optional(),
   gstin: z.string().trim().toUpperCase().optional(),
   tallyLedgers: TallyLedgerConfigSchema,

@@ -1,3 +1,5 @@
+import { commandSchema, type Command, type Query as DeskQuery } from "./command";
+import { PriceCommandSchema, type PriceCommand } from "./price-decisions";
 import { ShelfCommandSchema, type ShelfCommand } from "./shelf-actions";
 import {
   BadRequestException,
@@ -57,6 +59,28 @@ import { GrowthIntelligenceService } from "./growth-intelligence.service";
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class GrowthIntelligenceController {
   constructor(private readonly growth: GrowthIntelligenceService) {}
+
+  @Get("command")
+  @Roles("founder", "ca", "ops", "agency")
+  @ApiOperation({ summary: "Growth dashboard and daily action history" })
+  command(@CurrentUser() user: User, @Query() query: DeskQuery) {
+    return this.growth.desk(user, query);
+  }
+
+  @Get("search")
+  @Roles("founder", "ca", "ops", "agency")
+  @ApiOperation({ summary: "Find accessible SKUs, orders and locations" })
+  search(@CurrentUser() user: User, @Query("q") q: string) {
+    return this.growth.search(user, q);
+  }
+
+  @Post("command")
+  @Roles("founder", "ca", "ops", "agency")
+  @ApiOperation({ summary: "Update brand setup, personal views or daily tasks" })
+  @ApiZodBody(commandSchema)
+  saveCommand(@CurrentUser() user: User, @Body(new ZodValidationPipe(commandSchema)) cmd: Command) {
+    return this.growth.saveDesk(user, cmd);
+  }
 
   @Get("overview")
   @Roles("founder", "ca", "ops", "agency")
@@ -232,6 +256,22 @@ export class GrowthIntelligenceController {
     return this.growth.getSearchRankDashboard(user, { platform, city, keyword, pin, category });
   }
 
+  @Post("pricing/decisions")
+  @Roles("founder", "ca", "ops")
+  @ApiOperation({
+    summary: "Map competitor packs, save price rules, model margins or verify a price test",
+  })
+  @ApiZodBody(PriceCommandSchema)
+  @HttpCode(HttpStatus.OK)
+  @ApiOkResponse({ description: "Pricing simulation or saved decision revision." })
+  @ApiValidationError()
+  priceDecision(
+    @CurrentUser() user: User,
+    @Body(new ZodValidationPipe(PriceCommandSchema)) dto: PriceCommand,
+  ) {
+    return this.growth.priceCommand(user, dto);
+  }
+
   @Get("pricing")
   @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
@@ -241,6 +281,8 @@ export class GrowthIntelligenceController {
   @ApiQuery({ name: "platform", required: false })
   @ApiQuery({ name: "city", required: false })
   @ApiQuery({ name: "sku", required: false })
+  @ApiQuery({ name: "brand", required: false })
+  @ApiQuery({ name: "pin", required: false })
   @ApiQuery({ name: "undercutPct", required: false })
   @ApiQuery({ name: "maxDiscountPct", required: false })
   @ApiQuery({ name: "dispersionPct", required: false })
@@ -250,22 +292,19 @@ export class GrowthIntelligenceController {
     @Query("platform") platform?: string,
     @Query("city") city?: string,
     @Query("sku") sku?: string,
+    @Query("brand") brand?: string,
+    @Query("pin") pin?: string,
     @Query("undercutPct") undercutPct?: string,
     @Query("maxDiscountPct") maxDiscountPct?: string,
     @Query("dispersionPct") dispersionPct?: string,
   ) {
-    const parseNum = (raw: string | undefined, fallback: number) => {
-      if (!raw) return fallback;
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 1 && n <= 90 ? n : fallback;
-    };
     return this.growth.getPricingDashboard(user, {
       platform,
       city,
       sku,
-      undercutThresholdPct: parseNum(undercutPct, 8),
-      maxAuthorizedDiscountPct: parseNum(maxDiscountPct, 20),
-      dispersionThresholdPct: parseNum(dispersionPct, 5),
+      pin,
+      brand,
+      ...priceThresholds(undercutPct, maxDiscountPct, dispersionPct),
     });
   }
 
@@ -281,6 +320,10 @@ export class GrowthIntelligenceController {
   @ApiQuery({ name: "pin", required: false })
   @ApiQuery({ name: "category", required: false })
   @ApiQuery({ name: "sku", required: false })
+  @ApiQuery({ name: "brand", required: false })
+  @ApiQuery({ name: "undercutPct", required: false })
+  @ApiQuery({ name: "maxDiscountPct", required: false })
+  @ApiQuery({ name: "dispersionPct", required: false })
   @ApiProduces("text/csv")
   @ApiOkResponse({ description: "Formula-injection-safe CSV stream." })
   async exportCsv(
@@ -293,6 +336,10 @@ export class GrowthIntelligenceController {
     @Query("pin") pin?: string,
     @Query("category") category?: string,
     @Query("sku") sku?: string,
+    @Query("brand") brand?: string,
+    @Query("undercutPct") undercutPct?: string,
+    @Query("maxDiscountPct") maxDiscountPct?: string,
+    @Query("dispersionPct") dispersionPct?: string,
   ) {
     const resolved = type === "pricing" ? "pricing" : "search-rank";
     const { fileName, csv } = await this.growth.exportCsv(user, resolved, {
@@ -302,9 +349,25 @@ export class GrowthIntelligenceController {
       pin,
       category,
       sku,
+      brand,
+      ...priceThresholds(undercutPct, maxDiscountPct, dispersionPct),
     });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
     res.send(csv);
   }
+}
+
+function priceThresholds(undercut?: string, cap?: string, spread?: string) {
+  const parse = (raw: string | undefined, defaultValue: number) => {
+    if (!raw) return defaultValue;
+    if (typeof raw !== "string" || !/^\d{1,2}$/.test(raw) || Number(raw) < 1 || Number(raw) > 90)
+      throw new BadRequestException("Pricing thresholds must be whole percentages from 1 to 90.");
+    return Number(raw);
+  };
+  return {
+    undercutThresholdPct: parse(undercut, 8),
+    maxAuthorizedDiscountPct: parse(cap, 20),
+    dispersionThresholdPct: parse(spread, 5),
+  };
 }

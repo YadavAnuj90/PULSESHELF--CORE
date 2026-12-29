@@ -886,6 +886,8 @@ export class WorkspaceService {
       promoEvents,
       reconciliations,
       teamInvites,
+      weeklyReports,
+      growthDesk,
       briefLogs,
       subscriptionInvoices,
       auditLogs,
@@ -910,6 +912,8 @@ export class WorkspaceService {
       this.db.findMany("promoEvents", { organizationId: orgId }),
       this.db.findMany("reconciliations", { organizationId: orgId }),
       this.db.findMany("teamInvites", { organizationId: orgId }),
+      this.db.findMany("weeklyReports",{organizationId:orgId}),
+      this.db.findMany("growthDesk",{organizationId:orgId}),
       this.db.findMany("briefLogs", { organizationId: orgId }),
       this.db.findMany("subscriptionInvoices", { organizationId: orgId }),
       this.db.findMany("auditLogs", { organizationId: orgId }),
@@ -958,6 +962,8 @@ export class WorkspaceService {
           promoEvents,
           reconciliations,
           teamInvites,
+          weeklyReports,
+          growthDesk,
           briefLogs,
           subscriptionInvoices,
           auditLogs,
@@ -1023,6 +1029,8 @@ export class WorkspaceService {
         "promoEvents",
         "reconciliations",
         "teamInvites",
+        "weeklyReports",
+        "growthDesk",
         "briefLogs",
         "subscriptionInvoices",
         "jobs",
@@ -1030,6 +1038,8 @@ export class WorkspaceService {
         "auditLogs",
       ] as const;
 
+      await this.db.deleteMany("weeklyReports",{organizationId:orgId+":growth-sandbox"});
+      await this.db.deleteMany("growthDesk",{organizationId:orgId+":growth-sandbox"});
       const results = await Promise.all(
         collections.map((c) => this.db.deleteMany(c, { organizationId: orgId })),
       );

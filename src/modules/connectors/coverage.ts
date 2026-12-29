@@ -39,6 +39,20 @@ export const defaults = {
   csv: targetHeader,
 };
 export const controls = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("verify"),
+    platform: platformSchema,
+    revision: z.number().int().nonnegative(),
+    signature: z.string().regex(/^[a-f0-9]{64}$/),
+  }),
+  z.object({
+    action: z.literal("acknowledge"),
+    platform: platformSchema,
+    revision: z.number().int().nonnegative(),
+    signature: z.string().regex(/^[a-f0-9]{64}$/),
+    key: z.string().min(1).max(64),
+    note: z.string().trim().min(3).max(300),
+  }),
   z.object({ action: z.literal("sync"), stream: z.enum(streams), platform: platformSchema }),
   z.object({
     action: z.literal("schedule"),
@@ -72,6 +86,7 @@ export type CollectionState = {
   platform: QCommPlatform;
   id: string;
   payload: {
+    quality?: import("./reliability").QualityJournal;
     checks?: {
       at: number;
       expected: number;

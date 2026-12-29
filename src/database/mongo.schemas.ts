@@ -365,6 +365,16 @@ export const TeamInviteMongoSchema = new Schema(
 TeamInviteMongoSchema.index({ organizationId: 1, status: 1 });
 TeamInviteMongoSchema.index({ tokenHash: 1 }, { unique: true, sparse: true });
 
+const weeklyReportSchema = new Schema({
+  id:{type:String,required:true,unique:true},
+  organizationId:{type:String,required:true,index:true},
+  from:{type:String,required:true},revision:{type:Number,required:true},
+  report:{type:Schema.Types.Mixed,required:true},
+  changes:{type:[Schema.Types.Mixed],default:[]},
+},{versionKey:false,collection:"growth_weekly_reports"});
+weeklyReportSchema.index({organizationId:1,from:1},{unique:true});
+export const WeeklyReportModel = models.WeeklyReport || model("WeeklyReport",weeklyReportSchema);
+
 export const BriefLogMongoSchema = new Schema(
   {
     id: { type: String, required: true, unique: true },
@@ -372,6 +382,7 @@ export const BriefLogMongoSchema = new Schema(
     channel: { type: String, required: true },
     recipient: { type: String, required: true },
     messageText: { type: String, required: true },
+    isoWeek:String,reportFrom:String,attempt:Number,externalMessageId:String,errorMessage:String,
     status: { type: String, required: true },
     sentAt: { type: String, required: true },
   },
@@ -1172,6 +1183,7 @@ export const GrowthPriceObservationMongoSchema = new Schema(
     discountPct: { type: Number, required: true },
     effectivePer100Paisa: { type: Number, required: true },
     promoTag: { type: String, default: "" },
+    stockKnown: Boolean,
     inStock: { type: Boolean, default: true },
     observedAt: { type: String, required: true },
     createdAt: { type: String, required: true },
@@ -1235,11 +1247,12 @@ export const GrowthAdRecordMongoSchema = new Schema(
     clicks: { type: Number, required: true },
     ctr: { type: Number, required: true },
     spendPaise: { type: Number, required: true },
+    attributionKnown:Boolean, clicksKnown:Boolean, impressionsKnown:Boolean,
     directSalesPaise: { type: Number, required: true },
     indirectSalesPaise: { type: Number, required: true },
     totalSalesPaise: { type: Number, required: true },
-    roas: { type: Number, required: true },
-    acos: { type: Number, required: true },
+    roas: { type: Number, default: null },
+    acos: { type: Number, default: null },
     cpcPaise: { type: Number, required: true },
     orders: { type: Number, required: true },
     dailyBudgetPaise: { type: Number, default: 0 },
@@ -1293,13 +1306,14 @@ export const GrowthAdActionMongoSchema = new Schema(
     dailyBurnSavedPaise: { type: Number, required: true },
     estimatedMonthlyImpactPaise: { type: Number, required: true },
     currentRoas: { type: Number, required: true },
-    currentAcos: { type: Number, required: true },
+    currentAcos: { type: Number, default: null },
     breakevenAcosPct: { type: Number, default: null },
     oosSharePct: { type: Number, default: 0 },
     inStockSharePct: { type: Number, default: 100 },
     organicRank: { type: Number, default: null },
     sponsoredRank: { type: Number, default: null },
     competitorSponsoredCount: { type: Number, default: 0 },
+    reportFrom:String,reportTo:String,stockKnown:Boolean,history:{type:[Schema.Types.Mixed],default:undefined},
     observedDaysCount: { type: Number, default: 1 },
     observedClicksCount: { type: Number, default: 0 },
     dataConfidence: {
@@ -1351,3 +1365,29 @@ const shelfActions = new Schema({
   payload: { type: Schema.Types.Mixed, required: true },
 }, { versionKey: false, collection: "growth_shelf_actions" });
 export const GrowthShelfActionModel = models.GrowthShelfAction || model("GrowthShelfAction", shelfActions);
+
+const priceEvents = new Schema({
+  id: { type: String, required: true, unique: true },
+  organizationId: { type: String, required: true },
+  scope: { type: String, required: true },
+  revision: { type: Number, required: true },
+  payload: { type: Schema.Types.Mixed, required: true },
+}, { versionKey: false, collection: "growth_price_events" });
+priceEvents.index({ organizationId: 1, scope: 1, revision: 1 }, { unique: true });
+export const GrowthPriceEventModel = models.GrowthPriceEvent || model("GrowthPriceEvent", priceEvents);
+
+const growthAdPlans = new Schema({
+  id: { type: String, required: true, unique: true },
+  organizationId: { type: String, required: true, index: true },
+  revision: { type: Number, required: true },
+  payload: { type: Schema.Types.Mixed, required: true },
+}, { versionKey: false, collection: "growth_ad_plans" });
+export const GrowthAdPlanModel = models.GrowthAdPlan || model("GrowthAdPlan", growthAdPlans);
+
+const growthDeskSchema = new Schema({
+  id:{type:String,unique:true,required:true},
+  organizationId:{type:String,required:true,index:true},
+  revision:{type:Number,required:true},
+  payload:{type:Schema.Types.Mixed,required:true}
+},{versionKey:false,collection:"growth_desk"});
+export const GrowthDeskModel=models.GrowthDesk||model("GrowthDesk",growthDeskSchema);

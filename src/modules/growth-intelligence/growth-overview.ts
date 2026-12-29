@@ -14,7 +14,7 @@ export async function growthOverview(
 ) {
   const f = { organizationId: growthScope(org) };
   const showLocations = role !== "agency" && org.workspaceMode !== "SANDBOX";
-  const [stock, watchlist, ranks, prices, ads, queue, skuCount, states] = await Promise.all([
+  const [stock, watchlist, ranks, prices, adRows, queue, skuCount, states] = await Promise.all([
     showLocations ? availabilityForGrowth(db, org) : null,
     db.findMany("growthKeywords", f),
     db.findMany("growthRankObservations", f),
@@ -26,14 +26,20 @@ export async function growthOverview(
       { sort: { estimatedMonthlyImpactPaise: -1 } },
     ),
     db.count("skus", { organizationId: org.id }),
-    showLocations && showCollection ? db.findMany("collectionStates", f) : [],
+    db.findMany("collectionStates", f),
   ]);
   const ownBrandName = org.name;
   const rank = computeSearchRankDashboard({ ownBrandName, watchlist, observations: ranks, freshness:Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.rank])) });
-  const price = computePricingDashboard({ observations: prices });
+  const price = computePricingDashboard({
+    observations: prices,
+    events: await db.findMany("growthPriceEvents", f),
+    freshness: Object.fromEntries(states.map(s=>[s.platform,s.payload.rules.price])),
+  });
   const pins = stock?.pins ?? [];
   const latest = (values: string[]) =>
     values.reduce((last, s) => (last > s ? last : s), "") || null;
+  const todayIST=new Date(Date.now()+19800000).toISOString().slice(0,10);
+  const ads=adRows.filter(r=>r.date<=todayIST);
   const adEnd = latest(ads.map((r) => r.date));
   const adStart = adEnd
     ? new Date(Date.parse(adEnd) - 6 * 86400000).toISOString().slice(0, 10)
@@ -160,7 +166,7 @@ export async function growthOverview(
       rank: rank.summary.avgOrganicRank,
     },
     pricing: {
-      latest: latest(prices.map((r) => r.observedAt)),
+      latest: latest(price.listings.map((r) => r.history[0].at)),
       alerts: price.signals.length,
       undercuts: price.summary.undercutAlertsCount,
     },

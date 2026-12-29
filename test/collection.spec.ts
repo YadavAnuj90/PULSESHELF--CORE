@@ -167,6 +167,34 @@ describe("Automated marketplace collection", () => {
       .expect(200);
     expect(overview.body.dataHealth).toMatchObject({ gaps: 1, expected: 4, failed: 0 });
   });
+  it("acknowledges a coverage incident once and rechecks it without manufacturing recovery", async () => {
+    const market = await get();
+    expect(market.quality.state).toBe("Critical");
+    expect(market.quality.issues).toEqual([
+      expect.objectContaining({ key: "coverage-stock", severity: "Critical" }),
+    ]);
+    const input = {
+      action: "acknowledge",
+      signature: market.quality.signature,
+      revision: market.revision,
+      key: "coverage-stock",
+      note: "Requested an inventory export",
+    };
+    await post({ ...input, note: " " }).expect(400);
+    const results = await Promise.all([post(input), post(input)]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    const current = await get();
+    expect(current.quality.issues[0].acknowledged.note).toBe(input.note);
+    await post({
+      action: "verify",
+      signature: current.quality.signature,
+      revision: current.revision,
+    }).expect(201);
+    const report = await get();
+    expect(report.quality.issues[0].opened).toBe(market.quality.issues[0].opened);
+    expect(report.quality.archive).toHaveLength(0);
+    expect(report.gaps).toBe(1);
+  });
   it("rejects conflicting runs, invalid second pages and future timestamps without losing the checkpoint", async () => {
     const last = (await get()).sources[1].lastSuccess;
     const mock = jest
@@ -287,6 +315,7 @@ describe("Automated marketplace collection", () => {
         await request(app.getHttpServer()).get(path).set("Authorization", token).expect(200);
       }
       await post(sync, token).expect(403);
+      await post({ action: "verify", signature: "1".repeat(64), revision: 0 }, token).expect(403);
     }
   });
   it("keeps a second tenant isolated and collects five shelf feeds and four ad feeds only for its current owner", async () => {

@@ -1,3 +1,20 @@
+import { ModuleRef } from "@nestjs/core";
+import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { SimulatorService } from "../simulator/simulator.service";
+import { directory } from "../simulator/pin-intelligence";
+import { UpsertPinCodeMonitorSchema } from "../simulator/dto/simulator.dto";
+import { KeywordWatchlistUpsertSchema } from "./dto/growth-intelligence.dto";
+import {
+  bounds,
+  commandData,
+  hash,
+  permissions,
+  type Command,
+  type DeskRecord,
+  type Query,
+} from "./command";
+import { savePriceCommand, type PriceCommand } from "./price-decisions";
+import type { PriceFilters } from "./price-intelligence";
 import { saveShelfAction, type ShelfCommand } from "./shelf-actions";
 import type { ShelfFilters } from "./digital-shelf";
 import { growthOverview } from "./growth-overview";
@@ -37,7 +54,10 @@ export class GrowthIntelligenceService {
   private readonly partnerWebhookProvider = new LicensedPartnerWebhookProvider();
   private readonly nicheDemoProvider = new NicheSandboxDemoProvider();
 
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly modules: ModuleRef,
+  ) {}
 
   private async resolveOrgBrand(user: User) {
     const organizationId = user.activeOrganizationId;
@@ -49,6 +69,216 @@ export class GrowthIntelligenceService {
       throw new NotFoundException("Active workspace not found.");
     }
     return { organizationId: growthScope(org), ownBrandName: org.name, org };
+  }
+
+  async desk(user: User, query: Query) {
+    return this.db.readSnapshot(async () =>
+      commandData(this.db, (await this.resolveOrgBrand(user)).org, user, query),
+    );
+  }
+
+  async search(user: User, q: string) {
+    const { org, organizationId } = await this.resolveOrgBrand(user);
+    const access = permissions(org, user);
+    if (typeof q !== "string" || q.trim().length < 2 || q.length > 100)
+      throw new BadRequestException("Enter 2 to 100 characters.");
+    const term = q.trim().toLowerCase();
+    const f = { organizationId };
+    const [skus, orders, pins, stores] = await Promise.all([
+      access.catalog ? this.db.findMany("skus", f) : [],
+      access.stock ? this.db.findMany("poRecords", f) : [],
+      access.stock ? this.db.findMany("pinCodeMonitors", f) : [],
+      access.stock ? this.db.findMany("darkStoreStocks", f) : [],
+    ]);
+    const results: { label: string; hint: string; href: string }[] = [];
+    const add = (path: string, label: string, hint: string, value: string, extra = "") => {
+      if (![label, hint, extra].join(" ").toLowerCase().includes(term)) return;
+      const href = path + "?q=" + encodeURIComponent(value);
+      if (
+        results.some((r) => r.href === href) ||
+        results.filter((r) => r.href.startsWith(path + "?")).length >= 5
+      )
+        return;
+      results.push({ label, hint, href });
+    };
+    for (const s of skus)
+      add("/skus", s.internalSku, "SKU · " + s.title, s.internalSku, s.ean13Barcode);
+    for (const o of orders)
+      add("/oms", o.poNumber, "Order · " + o.platform + " · " + o.internalSku, o.poNumber);
+    for (const m of pins)
+      add(
+        "/availability",
+        m.city + " · " + m.pinCode,
+        m.platform + " · " + m.darkStoreCode,
+        m.pinCode,
+        m.internalSku,
+      );
+    for (const s of stores)
+      add(
+        "/dark-stores",
+        s.darkStoreCode,
+        s.platform + " · " + s.city,
+        s.darkStoreCode,
+        s.internalSku,
+      );
+    return { results };
+  }
+
+  private async configureBrand(
+    user: User,
+    organizationId: string,
+    cmd: Extract<Command, { kind: "profile" }>,
+  ) {
+    const internalSku = cmd.sku.toUpperCase();
+    if (!directory()[cmd.pin] || !(await this.db.findOne("skus", { organizationId, internalSku })))
+      throw new BadRequestException("Select a registered SKU and valid Indian PIN.");
+    const simulator = this.modules.get(SimulatorService, { strict: false });
+    const merge = (a: string[] = [], ...values: string[]) => [...new Set([...a, ...values])];
+    for (const platform of new Set(cmd.platforms)) {
+      const pinCode = cmd.pin;
+      const current = await this.db.findOne("pinCodeMonitors", {
+        organizationId,
+        internalSku,
+        platform,
+        pinCode,
+      });
+      if (current?.enabled) continue;
+      if (current)
+        throw new ConflictException("Enable the existing PIN monitor in Availability first.");
+      const monitor = UpsertPinCodeMonitorSchema.safeParse({
+        internalSku,
+        platform,
+        pinCode,
+        city: cmd.city,
+      });
+      if (!monitor.success) throw new BadRequestException("Check the monitor details.");
+      await simulator.upsertPinCodeMonitor(user, monitor.data);
+    }
+    for (const keyword of new Set(cmd.keywords)) {
+      const previous = await this.db.findOne("growthKeywords", {
+        organizationId,
+        normalizedKeyword: normalizeKeywordKey(keyword),
+      });
+      const dto = KeywordWatchlistUpsertSchema.safeParse({
+        keyword,
+        niche: cmd.category,
+        targetPlatforms: merge(previous?.targetPlatforms, ...cmd.platforms),
+        targetCities: merge(previous?.targetCities, normalizeCityName(cmd.city)),
+        targetPinCodes: merge(previous?.targetPinCodes, cmd.pin),
+        heroSkus: merge(previous?.heroSkus, internalSku),
+        competitorBrands: merge(previous?.competitorBrands, ...cmd.competitors),
+        fold1Cutoff: previous?.fold1Cutoff,
+        rankDropThreshold: previous?.rankDropThreshold,
+        estimatedDailyOrdersAtRank1: previous?.estimatedDailyOrdersAtRank1,
+        heroUnitPriceInr: (previous?.heroUnitPricePaisa ?? 0) / 100,
+      });
+      if (!dto.success)
+        throw new BadRequestException("Check keyword and watchlist limits for " + keyword);
+      await this.upsertKeyword(user, dto.data);
+    }
+  }
+
+  async saveDesk(user: User, cmd: Command) {
+    return this.db.runTransaction(async () => {
+      if (this.db.driverInfo.activeDriver === "mongodb" && !this.db.driverInfo.transactionsEnabled)
+        throw new ConflictException("Workspace edits require a transactional database.");
+      await this.db.lockAudit(user.activeOrganizationId);
+      const { org, organizationId } = await this.resolveOrgBrand(user);
+      const access = permissions(org, user);
+      const id =
+        cmd.kind === "task"
+          ? cmd.key
+          : cmd.kind === "view"
+            ? hash(organizationId, user.id, "view", cmd.label.toLowerCase())
+            : cmd.kind === "forget"
+              ? cmd.id
+              : hash(organizationId, "profile");
+      const f = { organizationId, id };
+      const previous = await this.db.findOne("growthDesk", f);
+      if (cmd.kind === "forget") {
+        if (previous?.payload.kind !== "view" || previous.payload.user !== user.id)
+          throw new NotFoundException("View not found.");
+        await this.db.deleteMany("growthDesk", f);
+        return { ok: true };
+      }
+      const revision = previous?.revision ?? 0;
+      let payload: DeskRecord["payload"];
+      if (cmd.kind === "view") {
+        bounds(cmd);
+        if (
+          !previous &&
+          (await this.db.findMany("growthDesk", { organizationId })).filter(
+            (r) => r.payload.kind === "view" && r.payload.user === user.id,
+          ).length >= 10
+        )
+          throw new BadRequestException("Remove a saved view first (maximum 10).");
+        payload = { kind: "view", user: user.id, config: cmd };
+      } else {
+        if (!access.manage || (cmd.kind === "profile" && !access.setup))
+          throw new ForbiddenException("Workspace editing is unavailable.");
+        if (cmd.revision !== revision)
+          throw new ConflictException("Updated elsewhere. Refresh and try again.");
+        if (cmd.kind === "profile") {
+          await this.configureBrand(user, organizationId, cmd);
+          payload = { kind: "profile", config: cmd };
+        } else {
+          const { tasks, members, today } = await commandData(this.db, org, user);
+          const item = tasks.find((t) => t.key === id);
+          if (!item) throw new NotFoundException("Action no longer available.");
+          const closed = ["Dismissed", "Resolved"].includes(item.status);
+          if (closed !== (cmd.action === "Reopen"))
+            throw new ConflictException("Check the current action status.");
+          if (cmd.action === "Assign") {
+            const member = members.find((m) => m.id === cmd.owner);
+            if (
+              !member ||
+              !cmd.due ||
+              cmd.due < today ||
+              (item.area === "Finance" && member.role === "ops")
+            )
+              throw new BadRequestException("Choose an eligible owner and a deadline from today.");
+          } else {
+            cmd.owner = item.owner;
+            cmd.due = item.due;
+          }
+          if (cmd.action === "Snooze" && (!cmd.until || cmd.until <= today || item.overdue))
+            throw new BadRequestException("Choose a future date. Reassign overdue work first.");
+          if (["Dismiss", "Resolve"].includes(cmd.action) && !cmd.note)
+            throw new BadRequestException("Add a reason.");
+          if (cmd.action === "Resolve" && !cmd.evidence)
+            throw new BadRequestException("Add an evidence reference.");
+          const { key, area, platform, title, detail, href, impact, basis, urgent, asOf } = item;
+          // Append to the stored history. The actor may see a redacted projection.
+          const history = previous?.payload.kind === "task" ? previous.payload.changes : [];
+          const baseline = history.length ? history[0].baseline : impact;
+          if (
+            cmd.after !== undefined &&
+            (cmd.action !== "Resolve" || impact === null || baseline === null)
+          )
+            throw new BadRequestException("A measured outcome requires a visible baseline.");
+          const after = cmd.action === "Resolve" ? cmd.after : undefined;
+          const change = {
+            ...cmd,
+            until: cmd.action === "Snooze" ? cmd.until : undefined,
+            after,
+            actor: user.id,
+            at: new Date().toISOString(),
+            baseline,
+            delta: after !== undefined && baseline !== null ? baseline - after : null,
+          };
+          payload = {
+            kind: "task",
+            issue: { key, area, platform, title, detail, href, impact, basis, urgent, asOf },
+            changes: [...history, change],
+          };
+        }
+      }
+      const record = { ...f, payload, revision: revision + 1 };
+      if (!previous) await this.db.insertOne("growthDesk", record);
+      else if (!(await this.db.updateOne("growthDesk", { ...f, revision }, record)))
+        throw new ConflictException("Refresh before editing.");
+      return { ok: true, id, revision: record.revision };
+    });
   }
 
   async overview(user: User) {
@@ -129,7 +359,7 @@ export class GrowthIntelligenceService {
         this.db.findMany("growthPriceObservations", { organizationId }),
       ]);
       const rankHashes = new Set(existingRank.map((r) => r.dedupHash));
-      const priceHashes = new Set(existingPrice.map((p) => p.dedupHash));
+      const priceHashes = new Map(existingPrice.map((p) => [p.dedupHash, p]));
 
       const newRanks = [];
       let skippedDuplicateRankCount = 0;
@@ -149,11 +379,27 @@ export class GrowthIntelligenceService {
       const newPrices = [];
       let skippedDuplicatePriceCount = 0;
       for (const p of batch.priceObservations) {
-        if (priceHashes.has(p.dedupHash)) {
+        const previous = priceHashes.get(p.dedupHash);
+        if (previous) {
+          if (
+            previous.packSizeValue !== p.packSizeValue ||
+            previous.packSizeUnit !== p.packSizeUnit ||
+            previous.isOwnBrand !== p.isOwnBrand ||
+            previous.matchedOwnSku !== p.matchedOwnSku ||
+            previous.promoTag !== p.promoTag ||
+            previous.inStock !== p.inStock
+          )
+            throw new BadRequestException(
+              "Conflicting price details for " +
+                p.skuCode +
+                " at " +
+                p.observedAt +
+                ". Check the source capture.",
+            );
           skippedDuplicatePriceCount += 1;
           continue;
         }
-        priceHashes.add(p.dedupHash);
+        priceHashes.set(p.dedupHash, p);
         newPrices.push(p);
       }
       if (newPrices.length > 0) {
@@ -292,24 +538,43 @@ export class GrowthIntelligenceService {
     });
   }
 
-  async getPricingDashboard(
-    user: User,
-    filters?: {
-      platform?: string;
-      city?: string;
-      sku?: string;
-      undercutThresholdPct?: number;
-      maxAuthorizedDiscountPct?: number;
-      dispersionThresholdPct?: number;
-    },
-  ) {
+  private async pricingData(user: User, filters?: PriceFilters) {
     const { organizationId, ownBrandName } = await this.resolveOrgBrand(user);
     const observations = await this.db.findMany("growthPriceObservations", { organizationId });
-    return {
-      ok: true,
-      ownBrandName,
-      ...computePricingDashboard({ observations, filters }),
+    const states = await this.db.findMany("collectionStates", { organizationId });
+    const events = await this.db.findMany("growthPriceEvents", { organizationId });
+    const freshness = Object.fromEntries(states.map((s) => [s.platform, s.payload.rules.price]));
+    const dashboard = computePricingDashboard({ observations, events, freshness, filters });
+    return { organizationId, ownBrandName, dashboard };
+  }
+
+  async getPricingDashboard(user: User, filters?: PriceFilters) {
+    return this.db.readSnapshot(async () => {
+      const { ownBrandName, dashboard } = await this.pricingData(user, filters);
+      return { ok: true, ownBrandName, ...dashboard };
+    });
+  }
+
+  async priceCommand(user: User, cmd: PriceCommand) {
+    const driver = this.db.driverInfo;
+    if (
+      cmd.action !== "preview" &&
+      driver.activeDriver === "mongodb" &&
+      !driver.transactionsEnabled
+    )
+      throw new BadRequestException("Saving pricing changes requires MongoDB transactions.");
+    const execute = async () => {
+      if (cmd.action !== "preview") await this.db.lockFinance(user.activeOrganizationId!);
+      const filters =
+        cmd.action === "plan" || cmd.action === "preview"
+          ? { maxAuthorizedDiscountPct: cmd.cap }
+          : undefined;
+      const { organizationId, dashboard } = await this.pricingData(user, filters);
+      return savePriceCommand(this.db, organizationId, user.id, cmd, dashboard);
     };
+    return cmd.action === "preview"
+      ? this.db.readSnapshot(execute)
+      : this.db.runTransaction(execute);
   }
 
   /**
@@ -349,7 +614,7 @@ export class GrowthIntelligenceService {
   async exportCsv(
     user: User,
     type: "search-rank" | "pricing",
-    filters?: ShelfFilters & { sku?: string },
+    filters?: ShelfFilters & PriceFilters,
   ): Promise<{ fileName: string; csv: string }> {
     if (type === "pricing") {
       const dash = await this.getPricingDashboard(user, filters);

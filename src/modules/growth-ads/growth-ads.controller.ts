@@ -1,3 +1,5 @@
+import { BudgetCommandSchema, type BudgetCommand } from "./ad-budget";
+import type { AdFilters } from "./ad-insights";
 import {
   BadRequestException,
   Body,
@@ -59,6 +61,32 @@ import { normalizeAdPlatform } from "./parsers/growth-ad-report.parser";
 export class GrowthAdsController {
   constructor(private readonly ads: GrowthAdsService) {}
 
+  @Post("budget")
+  @HttpCode(HttpStatus.OK)
+  @Roles("founder", "ca", "ops")
+  @ApiOperation({ summary: "Propose, approve, record or measure a budget-neutral transfer" })
+  @ApiZodBody(BudgetCommandSchema)
+  @ApiOkResponse({ description: "Budget plan ID and revision." })
+  @ApiValidationError()
+  budget(
+    @CurrentUser() user: User,
+    @Body(new ZodValidationPipe(BudgetCommandSchema)) dto: BudgetCommand,
+  ) {
+    return this.ads.budgetDecision(user, dto);
+  }
+
+  @Get("performance.csv")
+  @Roles("founder", "ca", "ops", "agency")
+  @ApiOperation({ summary: "Export filtered performance and stock risk by target" })
+  @ApiProduces("text/csv")
+  @ApiOkResponse({ description: "Filtered ad targets in rupees." })
+  async performance(@CurrentUser() user: User, @Res() res: Response, @Query() filters: AdFilters) {
+    const csv = await this.ads.performanceCsv(user, filters);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="PulseShelf_Ad_Targets.csv"');
+    res.send(csv);
+  }
+
   @Get()
   @Roles("founder", "ca", "ops", "agency")
   @ApiOperation({
@@ -66,6 +94,9 @@ export class GrowthAdsController {
       "Load Unified Ad ROAS Command Center KPIs, 4-platform channel mix, Rule-based Action Queue, and Keyword/SKU ROAS table",
   })
   @ApiQuery({ name: "platform", required: false, enum: GROWTH_AD_PLATFORMS })
+  @ApiQuery({ name: "campaign", required: false })
+  @ApiQuery({ name: "group", required: false })
+  @ApiQuery({ name: "keyword", required: false })
   @ApiQuery({ name: "city", required: false })
   @ApiQuery({ name: "sku", required: false })
   @ApiQuery({ name: "dateFrom", required: false })
@@ -74,12 +105,24 @@ export class GrowthAdsController {
   getDashboard(
     @CurrentUser() user: User,
     @Query("platform") platform?: string,
+    @Query("campaign") campaign?: string,
+    @Query("group") group?: string,
+    @Query("keyword") keyword?: string,
     @Query("city") city?: string,
     @Query("sku") sku?: string,
     @Query("dateFrom") dateFrom?: string,
     @Query("dateTo") dateTo?: string,
   ) {
-    return this.ads.getCommandCenterDashboard(user, { platform, city, sku, dateFrom, dateTo });
+    return this.ads.getCommandCenterDashboard(user, {
+      platform,
+      city,
+      sku,
+      dateFrom,
+      dateTo,
+      campaign,
+      group,
+      keyword,
+    });
   }
 
   @Post("ingest/upload")
@@ -211,8 +254,13 @@ export class GrowthAdsController {
     @Res() res: Response,
     @Query("platform") platform?: string,
     @Query("status") status?: string,
+    @Query() filters?: AdFilters,
   ) {
-    const { fileName, csv } = await this.ads.exportActionSheetCsv(user, { platform, status });
+    const { fileName, csv } = await this.ads.exportActionSheetCsv(user, {
+      ...filters,
+      platform,
+      status,
+    });
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
     res.send(csv);

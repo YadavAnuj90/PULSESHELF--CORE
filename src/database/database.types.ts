@@ -721,10 +721,12 @@ export interface BriefLog {
   channel: "whatsapp" | "email";
   recipient: string;
   messageText: string;
-  status: "SENT_SIMULATED" | "SENT_CLOUD_API" | "SENT_EMAIL" | "FAILED";
+  status: "SENDING" | "SENT_SIMULATED" | "SENT_CLOUD_API" | "SENT_EMAIL" | "FAILED";
   externalMessageId?: string;
   errorMessage?: string;
   isoWeek?: string;
+  reportFrom?: string;
+  attempt?:number;
   sentAt: string;
 }
 
@@ -1124,6 +1126,7 @@ export interface GrowthPriceObservationRecord {
   discountPct: number;
   effectivePer100Paisa: number;
   promoTag: string;
+  stockKnown?: boolean;
   inStock: boolean;
   observedAt: string;
   createdAt: string;
@@ -1167,6 +1170,9 @@ export interface GrowthAdPerformanceRecord {
   productTitle: string;
   city: string;
   date: string;
+  attributionKnown?:boolean;
+  clicksKnown?:boolean;
+  impressionsKnown?:boolean;
   impressions: number;
   clicks: number;
   ctr: number;
@@ -1174,8 +1180,8 @@ export interface GrowthAdPerformanceRecord {
   directSalesPaise: number;
   indirectSalesPaise: number;
   totalSalesPaise: number;
-  roas: number;
-  acos: number;
+  roas: number | null;
+  acos: number | null;
   cpcPaise: number;
   orders: number;
   dailyBudgetPaise: number;
@@ -1214,13 +1220,17 @@ export interface GrowthAdActionRecord {
   dailyBurnSavedPaise: number;
   estimatedMonthlyImpactPaise: number;
   currentRoas: number;
-  currentAcos: number;
+  currentAcos: number | null;
   breakevenAcosPct: number | null;
   oosSharePct: number;
   inStockSharePct: number;
   organicRank: number | null;
   sponsoredRank: number | null;
   competitorSponsoredCount: number;
+  reportFrom?:string;
+  reportTo?:string;
+  stockKnown?:boolean;
+  history?:{by:string;at:string;status:string;note?:string}[];
   observedDaysCount: number;
   observedClicksCount: number;
   dataConfidence: GrowthAdDataConfidence;
@@ -1251,6 +1261,8 @@ export interface GrowthManagedAdsConfigRecord {
 export interface DatabaseSchema {
   growthAdUploads: GrowthAdUploadBatchRecord[];
   growthAdRecords: GrowthAdPerformanceRecord[];
+  growthAdPlans: import("../modules/growth-ads/ad-budget").AdPlan[];
+  growthPriceEvents: import("../modules/growth-intelligence/price-decisions").PriceEvent[];
   growthShelfActions: import("../modules/growth-intelligence/shelf-actions").ShelfAction[];
   growthAdActions: GrowthAdActionRecord[];
   growthManagedAdsConfigs: GrowthManagedAdsConfigRecord[];
@@ -1300,6 +1312,8 @@ export interface DatabaseSchema {
   promoEvents: PromoEventRecord[];
   reconciliations: ReconciliationItem[];
   teamInvites: TeamInvite[];
+  growthDesk: import("../modules/growth-intelligence/command").DeskRecord[];
+  weeklyReports: import("../modules/notifications/weekly").WeeklyRecord[];
   briefLogs: BriefLog[];
   subscriptionInvoices: SubscriptionInvoice[];
   billingSequences: BillingSequenceRecord[];

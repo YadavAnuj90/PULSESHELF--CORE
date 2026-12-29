@@ -31,6 +31,7 @@ export class EmailService {
 
   async sendTransactional(params: {
     idempotencyKey?:string;
+    signal?:AbortSignal;
     to: string;
     subject: string;
     text: string;
@@ -62,6 +63,7 @@ export class EmailService {
 
       const resp = await fetch("https://api.resend.com/emails", {
         method: "POST",
+        ...(params.signal?{signal:params.signal}:{}),
         headers: {
           Authorization: `Bearer ${ENV.resendApiKey}`,
           ...(params.idempotencyKey?{"Idempotency-Key":params.idempotencyKey}:{}),

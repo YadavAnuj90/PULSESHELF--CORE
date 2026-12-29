@@ -63,12 +63,12 @@ export const PartnerPriceRowSchema = z.object({
   isOwnBrand: z.boolean().default(false),
   matchedOwnSku: z.string().trim().max(80).optional(),
   productTitle: z.string().trim().min(2).max(180),
-  packSizeValue: z.number().positive().max(100000).default(100),
-  packSizeUnit: z.enum(["g", "ml", "unit"]).default("g"),
+  packSizeValue: z.number().positive().max(100000),
+  packSizeUnit: z.enum(["g", "ml", "unit", "kg", "l", "pcs"]),
   mrpInr: z.number().positive().max(500000),
   sellingPriceInr: z.number().positive().max(500000),
   promoTag: z.string().trim().max(60).default(""),
-  inStock: z.boolean().default(true),
+  inStock: z.boolean().optional(),
   observedAt: z.string().datetime(),
 });
 

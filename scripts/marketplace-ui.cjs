@@ -116,12 +116,21 @@ const { NestFactory } = req("@nestjs/core");
           await page.getByText("Coverage settings",{exact:true}).click();
           await page.locator('textarea[name="csv"]').fill("kind,subject,city,pin,store\nprice,OATS,Delhi,110001,\nstock,OATS,,110002,");
           await press("Save coverage");
-          await page.getByText("2 gaps",{exact:true}).waitFor();
+          await page.getByRole("button",{name:/Blinkit.*Critical.*2 gaps/}).waitFor();
+          await page.getByText("Data reliability · Blinkit",{exact:true}).waitFor();
+          const priceIssue=page.locator("article").filter({hasText:"price coverage"}).first();
+          await priceIssue.getByLabel("Note for price coverage").fill("Checking seller export");
+          await priceIssue.getByRole("button",{name:"Acknowledge",exact:true}).click();
+          await page.getByRole("status").filter({hasText:"Acknowledgement recorded."}).waitFor();
           await page.locator('input[name="enabled"]').check();
           await press("Save schedule");
           await page.getByText("Rank & pricing · Schedule changed").waitFor();
           await press("Sync now");
           await page.getByText("1 / 1 fresh",{exact:true}).waitFor();
+          await press("Verify coverage");
+          await page.getByRole("status").filter({hasText:"Coverage verified. 1 active issues."}).waitFor();
+          await page.getByText("Recovery history (1)",{exact:true}).click();
+          await page.getByText("price coverage · Recovered",{exact:true}).waitFor();
           const file=page.waitForEvent("download");
           await press("Export all gaps");
           const csv=fs.readFileSync(await (await file).path(),"utf8");
@@ -132,14 +141,24 @@ const { NestFactory } = req("@nestjs/core");
           assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
           await page.getByRole("button",{name:/Flipkart Minutes/}).click();
           assert.equal(await page.getByText("Advertising",{exact:true}).count(),0);
+          await page.goto(base+"/growth/pricing");
+          await page.getByText("OATS · Blinkit · Delhi · 110001 · 200g",{exact:true}).waitFor();
+          await page.getByRole("region",{name:"Pricing intelligence"}).getByText("₹45.00",{exact:true}).first().waitFor();
+          const overview=page.waitForResponse(r=>new URL(r.url()).pathname==="/api/growth/command"&&r.ok());
           await page.goto(base+"/dashboard");
-          await page.getByText(/1 \/ 2 targets fresh/).waitFor();
+          await page.getByText("Price & Undercuts",{exact:true}).waitFor();
+          const {dataHealth}=await (await overview).json();
+          assert.equal(dataHealth.expected,2);
+          assert.equal(dataHealth.gaps,1);
+          assert.equal(dataHealth.reliability[0].state,"Critical");
+          await page.getByRole("link",{name:/Blinkit.*Critical/}).click();
+          await page.getByText("Data reliability · Blinkit",{exact:true}).waitFor();
           assert.deepEqual(errors,[]);
           console.log("Collection settings, manual pull, schedule, gap export, mobile layout, dashboard passed.");
           return;
         }
         if(process.argv.includes("--growth")){
-          await require("./growth-ui.cjs")({page,base,post,founder,password,errors});
+          await require("./growth-ui.cjs")({page,base,post,founder,password,errors,db,organizationId:activeOrganization.id});
           return;
         }
         if(process.argv.includes("--replenishment")){
@@ -180,7 +199,8 @@ const { NestFactory } = req("@nestjs/core");
           await page.setViewportSize({width:390,height:844});
           for(const tab of ["Demand forecast","EOQ & capital plan",/^PO approvals/,/^Backtest \(/,"Settings & overrides"]){
             await press(tab);
-            assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Mobile overflow "+tab);
+            const overflow=await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1?[]:[...document.querySelectorAll("main *")].filter(el=>el.getBoundingClientRect().right>innerWidth+1).slice(0,8).map(el=>[el.tagName,el.getAttribute("class"),el.getBoundingClientRect().right]));
+            assert.deepEqual(overflow,[],"Mobile overflow "+tab+" "+JSON.stringify(overflow));
           }
           await press("EOQ & capital plan");
           await press("Review PO");
@@ -309,7 +329,8 @@ const { NestFactory } = req("@nestjs/core");
           await page.setViewportSize({width:390,height:840});
           for(const tab of [/^Warehouses & bins/,/^Immutable ledger/,"Execution & picklist",/^Audits & transfers/,/^Mobile scanner/,/^Productivity & recalls/]){
             await press(tab);
-            assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Mobile overflow "+tab);
+            const overflow=await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1?[]:[...document.querySelectorAll("main *")].filter(el=>el.getBoundingClientRect().right>innerWidth+1).slice(0,8).map(el=>[el.tagName,el.getAttribute("class"),el.getBoundingClientRect().right]));
+            assert.deepEqual(overflow,[],"Mobile overflow "+tab+" "+JSON.stringify(overflow));
           }
           for(const role of ["ops","ca"]){
             const {invite}=await post("team/invite",{role,email:role+"42@example.com"},founder);
@@ -443,14 +464,18 @@ const { NestFactory } = req("@nestjs/core");
           await press("Add monitors");
           await page.getByText(/1 monitors added/).waitFor();
           await press("Map");
-          await page.getByLabel("Territory", { exact: true }).selectOption({ label: "NCR" });
+          async function chooseFilter(label,value){
+            await page.getByRole("button",{name:label,exact:true}).click();
+            await page.getByRole("option",{name:value,exact:true}).click();
+          }
+          await chooseFilter("Territory","NCR");
           await page
             .getByText(/480.*day at risk/)
             .first()
             .waitFor();
-          await page.getByLabel("platforms", { exact: true }).selectOption("Blinkit");
-          await page.getByLabel("products", { exact: true }).selectOption("OATS");
-          await page.getByLabel("cities / areas", { exact: true }).selectOption("Gurugram");
+          await chooseFilter("platforms","Blinkit");
+          await chooseFilter("products","OATS");
+          await chooseFilter("cities / areas","Gurugram");
           await page
             .getByRole("button", { name: /122001 · Gurgaon/ })
             .first()
@@ -460,7 +485,7 @@ const { NestFactory } = req("@nestjs/core");
           await page.getByText("City availability",{exact:true}).waitFor();
           await page.getByText("Geographic opportunity").waitFor();
           await page.getByText(/480 daily exposure/).waitFor();
-          await page.getByLabel("Comparison period").selectOption("30");
+          await chooseFilter("Comparison period","Last 30 days");
           await page.getByText(/1 priced outage · 30d/).waitFor();
           await press("Forecast");
           await page.getByText("Stockout forecast",{exact:true}).waitFor();
@@ -699,7 +724,8 @@ const { NestFactory } = req("@nestjs/core");
           await page.setViewportSize({width:390,height:840});
           for(const tab of [/^Order inbox/,"14-stage lifecycle",/Backorders & substitutions/,/^Returns & SOR/,"Marketplace rules","Order intelligence"]){
             await press(tab);
-            assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"Mobile overflow "+tab);
+            const overflow=await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1?[]:[...document.querySelectorAll("main *")].filter(el=>el.getBoundingClientRect().right>innerWidth+1).slice(0,8).map(el=>[el.tagName,el.getAttribute("class"),el.getBoundingClientRect().right]));
+            assert.deepEqual(overflow,[],"Mobile overflow "+tab+" "+JSON.stringify(overflow));
           }
           await press(/^Order inbox/);
           await page.locator("tr").filter({hasText:"OMS-4101"}).first().click();

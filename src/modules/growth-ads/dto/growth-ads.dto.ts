@@ -19,6 +19,7 @@ export type AdDemoSeedDto = z.infer<typeof AdDemoSeedSchema>;
 export const AdActionDecisionSchema = z.object({
   status: z.enum(["APPROVED", "APPLIED", "DISMISSED", "OPEN"]),
   note: z.string().trim().max(300).optional(),
+  updatedAt: z.string().datetime().optional(),
 });
 export type AdActionDecisionDto = z.infer<typeof AdActionDecisionSchema>;
 

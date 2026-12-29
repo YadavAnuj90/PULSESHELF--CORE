@@ -251,11 +251,11 @@ function buildPriceRecord(params: {
   matchedOwnSku?: string;
   productTitle: string;
   packSizeValue: number;
-  packSizeUnit: "g" | "ml" | "unit";
+  packSizeUnit: "g" | "ml" | "unit" | "kg" | "l" | "pcs";
   mrpInr: number | string;
   sellingPriceInr: number | string;
   promoTag: string;
-  inStock: boolean;
+  inStock?: boolean;
   observedAt: string;
   nowIso: string;
 }): GrowthPriceObservationRecord {
@@ -277,10 +277,22 @@ function buildPriceRecord(params: {
   }
   const discountPaisa = Math.max(0, safe(mrpPaisa - sellingPricePaisa));
   const discountPct = mrpPaisa > 0 ? Math.round((discountPaisa * 1000) / mrpPaisa) / 10 : 0;
+  const rawUnit = params.packSizeUnit;
+  const packSizeUnit =
+    rawUnit === "kg" ? "g" : rawUnit === "l" ? "ml" : rawUnit === "pcs" ? "unit" : rawUnit;
+  const packSizeValue = params.packSizeValue * (rawUnit === "kg" || rawUnit === "l" ? 1000 : 1);
+  if (
+    !Number.isFinite(packSizeValue) ||
+    packSizeValue < 0.001 ||
+    packSizeValue > 100000 ||
+    (packSizeUnit === "unit" && !Number.isInteger(packSizeValue))
+  ) {
+    throw new BadRequestException("Check the pack quantity. Piece counts must be whole numbers.");
+  }
   const effectivePer100Paisa = computeEffectivePer100Paisa(
     sellingPricePaisa,
-    params.packSizeValue,
-    params.packSizeUnit,
+    packSizeValue,
+    packSizeUnit,
   );
 
   const dedupHash = computePriceDedupHash({
@@ -309,15 +321,16 @@ function buildPriceRecord(params: {
     isOwnBrand: params.isOwnBrand,
     ...(params.matchedOwnSku ? { matchedOwnSku: params.matchedOwnSku.trim().toUpperCase() } : {}),
     productTitle: params.productTitle.trim(),
-    packSizeValue: params.packSizeValue,
-    packSizeUnit: params.packSizeUnit,
+    packSizeValue,
+    packSizeUnit,
     mrpPaisa,
     sellingPricePaisa,
     discountPaisa,
     discountPct,
     effectivePer100Paisa,
     promoTag: params.promoTag.trim(),
-    inStock: params.inStock,
+    stockKnown: params.inStock !== undefined,
+    inStock: params.inStock ?? true,
     observedAt,
     createdAt: params.nowIso,
   };
@@ -433,7 +446,12 @@ export class SellerPortalUploadProvider implements GrowthObservationProvider<Sel
       const spStr = getField(r, ["sellingprice", "sellingpriceinr", "price", "sp"]) || "0";
       const observedAt = getField(r, ["observedat", "timestamp", "date"]);
       const inStockRaw = getField(r, ["instock", "available"]).toLowerCase();
-      const inStock = inStockRaw === "" || !["false", "0", "no", "oos"].includes(inStockRaw);
+      if (
+        inStockRaw &&
+        !["true", "1", "yes", "false", "0", "no", "oos", "unknown"].includes(inStockRaw)
+      )
+        throw new BadRequestException("Use true, false or unknown for stock on row " + (i + 2));
+      const inStock = !["false", "0", "no", "oos"].includes(inStockRaw);
 
       if (keyword) {
         const orgRankRaw = getField(r, ["organicrank", "orgrank"]);
@@ -468,7 +486,9 @@ export class SellerPortalUploadProvider implements GrowthObservationProvider<Sel
             sponsoredRank,
             slotPosition,
             slotType,
-            inStock: ["true","1","yes","false","0","no","oos"].includes(inStockRaw) ? inStock : undefined,
+            inStock: ["true", "1", "yes", "false", "0", "no", "oos"].includes(inStockRaw)
+              ? inStock
+              : undefined,
             mrpInr: mrpStr,
             sellingPriceInr: spStr,
             observedAt,
@@ -487,13 +507,12 @@ export class SellerPortalUploadProvider implements GrowthObservationProvider<Sel
         if (
           !Number.isFinite(packVal) ||
           packVal <= 0 ||
-          !["g", "ml", "unit", "pcs"].includes(unitRaw)
+          !["g", "ml", "unit", "pcs", "kg", "l"].includes(unitRaw)
         )
           throw new BadRequestException(
-            "Enter a positive pack size and unit (g, ml, unit or pcs) on row " + (i + 2),
+            "Enter a positive pack size and unit (g, kg, ml, l, unit or pcs) on row " + (i + 2),
           );
-        const packSizeUnit: "g" | "ml" | "unit" =
-          unitRaw === "ml" ? "ml" : unitRaw === "unit" || unitRaw === "pcs" ? "unit" : "g";
+        const packSizeUnit = unitRaw as "g" | "ml" | "unit" | "kg" | "l" | "pcs";
         const promoTag = getField(r, ["promotag", "promo", "offer"]);
         const matchedOwnSku = getField(r, ["matchedownsku", "ownsku", "benchmarksku"]) || undefined;
 
@@ -515,7 +534,9 @@ export class SellerPortalUploadProvider implements GrowthObservationProvider<Sel
             mrpInr: mrpStr,
             sellingPriceInr: spStr,
             promoTag,
-            inStock,
+            inStock: ["true", "1", "yes", "false", "0", "no", "oos"].includes(inStockRaw)
+              ? inStock
+              : undefined,
             observedAt,
             nowIso,
           }),
@@ -633,7 +654,8 @@ export class NicheSandboxDemoProvider implements GrowthObservationProvider<DemoS
   ): Promise<NormalizedGrowthBatch> {
     const brand = input.ownBrandName?.trim() || ownBrandName || "PulseBrand";
     const batchRef = `demo_${input.niche}`;
-    const anchorMs = Math.floor((Date.now() - 6 * 3_600_000) / 86_400_000) * 86_400_000 + 6 * 3_600_000;
+    const anchorMs =
+      Math.floor((Date.now() - 6 * 3_600_000) / 86_400_000) * 86_400_000 + 6 * 3_600_000;
     const nowIso = new Date(anchorMs).toISOString();
     const dayIso = (daysAgo: number) => new Date(anchorMs - daysAgo * 86_400_000).toISOString();
 
@@ -893,8 +915,9 @@ export class NicheSandboxDemoProvider implements GrowthObservationProvider<DemoS
 
             // Competitor shelf slots (Top 10 / Top 20)
             pack.competitors.forEach((comp, compIdx) => {
-              const compSlot = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]
-                .filter(slot => slot !== ownOrgRank && slot !== ownSponRank)[compIdx];
+              const compSlot = [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+              ].filter((slot) => slot !== ownOrgRank && slot !== ownSponRank)[compIdx];
               rankObservations.push(
                 buildRankRecord({
                   organizationId,

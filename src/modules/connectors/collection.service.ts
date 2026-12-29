@@ -1,3 +1,4 @@
+import { status, sourcesFor, reliability, evaluate, reconcileQuality } from "./reliability";
 import {
   ConflictException,
   ForbiddenException,
@@ -26,36 +27,12 @@ import {
   parseTargets,
   streams,
   type CollectionState,
-  type SourceState,
   type Stream,
 } from "./coverage";
 
 type Command = z.infer<typeof controls>;
 type Payload = CollectionState["payload"];
 type Stock = (u: User, p: QCommPlatform) => Promise<{ message: string; review?: boolean }>;
-type Grant = ReturnType<ReturnType<typeof configuredSources>["get"]>;
-function status(s: SourceState, g: Grant, owner: string, now: number) {
-  const cfg = s.schedule;
-  const enabled = cfg ? cfg.enabled && cfg.owner === owner : !!(g?.owner && g.minutes);
-  const minutes = cfg?.minutes ?? g?.minutes ?? 60;
-  const failures = s.failures ?? 0;
-  const delay = failures ? Math.min(minutes, 5 * 2 ** Math.min(failures - 1, 8)) : minutes;
-  const nextAt =
-    g && enabled ? Math.max(s.retryAt ?? 0, (s.lastAttempt ?? 0) + delay * 60000) : null;
-  return {
-    connected: !!g,
-    enabled,
-    minutes,
-    running: (s.lease?.until ?? 0) > now,
-    lastAttempt: s.lastAttempt,
-    lastSuccess: s.lastSuccess,
-    outcome: s.lease && s.lease.until <= now ? "Failed" : s.outcome,
-    message: s.lease && s.lease.until <= now ? "Worker interrupted. Retry collection." : s.message,
-    failures,
-    retryAt: s.retryAt,
-    nextAt: nextAt && !s.lastAttempt ? now : nextAt,
-  };
-}
 function record(
   p: Payload,
   actor: string,
@@ -122,51 +99,44 @@ export class CollectionService {
   async read(u: User, org: Organization) {
     if (!allowed(u, org, "all", false))
       throw new ForbiddenException("Growth, ads and connector read access required.");
+    return this.db.readSnapshot(() => this.report(u, org));
+  }
+
+  private async report(u: User, org: Organization) {
     const config = configuredSources(),
       db = this.db,
       f = { organizationId: org.id };
-    return db.readSnapshot(async () => {
-      const [states, stock, watchlist, ranks, prices, ads, runs] = await Promise.all([
-        db.findMany("collectionStates", f),
-        availabilityForGrowth(db, org),
-        db.findMany("growthKeywords", f),
-        db.findMany("growthRankObservations", f),
-        db.findMany("growthPriceObservations", f),
-        db.findMany("growthAdRecords", f),
-        db.findMany("marketplaceRuns", f),
-      ]);
-      const completed = new Set(runs.map((r) => r.payload.replay));
-      const now = Date.now();
-      return {
-        now,
-        canWrite: allowed(u, org, "all", true),
-        scheduler: process.env.CONNECTOR_SCHEDULER !== "off" && process.env.NODE_ENV !== "test",
-        markets: coverage({ stock, watchlist, ranks, prices, ads, states }, now).map((m) => {
-          const p = states.find((s) => s.platform === m.platform)?.payload;
-          return {
-            ...m,
-            revision: p?.revision ?? 0,
-            history: p?.history ?? [],
-            checks: p?.checks ?? [],
-            review: runs.filter(
-              (r) =>
-                r.platform === m.platform && r.payload.status === "Review" && !completed.has(r.id),
-            ).length,
-            sources: streams
-              .filter((k) => m.platform !== "Minutes" || k !== "ads")
-              .map((stream) => ({
-                stream,
-                ...status(
-                  p?.sources[stream] ?? {},
-                  config.get(org, m.platform, stream),
-                  org.ownerUserId,
-                  now,
-                ),
-              })),
-          };
-        }),
-      };
-    });
+    const [states, stock, watchlist, ranks, prices, ads, runs] = await Promise.all([
+      db.findMany("collectionStates", f),
+      availabilityForGrowth(db, org),
+      db.findMany("growthKeywords", f),
+      db.findMany("growthRankObservations", f),
+      db.findMany("growthPriceObservations", f),
+      db.findMany("growthAdRecords", f),
+      db.findMany("marketplaceRuns", f),
+    ]);
+    const completed = new Set(runs.map((r) => r.payload.replay));
+    const now = Date.now();
+    return {
+      now,
+      canWrite: allowed(u, org, "all", true),
+      scheduler: process.env.CONNECTOR_SCHEDULER !== "off" && process.env.NODE_ENV !== "test",
+      markets: coverage({ stock, watchlist, ranks, prices, ads, states }, now).map((m) => {
+        const p = states.find((s) => s.platform === m.platform)?.payload;
+        const market = {
+          ...m,
+          revision: p?.revision ?? 0,
+          history: p?.history ?? [],
+          checks: p?.checks ?? [],
+          review: runs.filter(
+            (r) =>
+              r.platform === m.platform && r.payload.status === "Review" && !completed.has(r.id),
+          ).length,
+          sources: sourcesFor(config, org, m.platform, p, now),
+        };
+        return { ...market, quality: reliability(m, market.sources, market.review, p, now) };
+      }),
+    };
   }
   async update(u: User, a: Exclude<Command, { action: "sync" }>) {
     return this.mutate(u.activeOrganizationId, a.platform, async (p, org) => {
@@ -174,6 +144,27 @@ export class CollectionService {
         throw new ForbiddenException("Collection write access required.");
       if (a.revision !== p.revision)
         throw new ConflictException("Settings changed. Refresh and try again.");
+      if (a.action === "acknowledge" || a.action === "verify") {
+        const { markets, now } = await this.report(u, org);
+        const market = markets.find((m) => m.platform === a.platform);
+        if (!market || market.quality.signature !== a.signature)
+          throw new ConflictException("Reliability changed. Refresh and check the latest signals.");
+        const result = evaluate(market, market.sources, market.review, now);
+        p.quality = reconcileQuality(
+          p.quality,
+          result,
+          market,
+          market.sources,
+          now,
+          a.action === "acknowledge" ? { actor: u.id, key: a.key, note: a.note } : undefined,
+        );
+        const message =
+          a.action === "acknowledge"
+            ? "Acknowledgement recorded."
+            : "Coverage verified. " + result.issues.length + " active issues.";
+        record(p, u.id, "all", a.action === "acknowledge" ? "Acknowledged" : "Verified", message);
+        return { message };
+      }
       if (a.action === "rules") {
         parseTargets(a.rules.csv, a.platform);
         p.rules = a.rules;
@@ -302,6 +293,18 @@ export class CollectionService {
       await this.mutate(org.id, m.platform, async (p) => {
         const checks = (p.checks ??= []);
         if (p.revision !== m.revision || (checks[0] && now - checks[0].at < 14 * 60000)) return;
+        if (
+          reliability(m, m.sources, m.review, p, now).signature !== m.quality.signature ||
+          (p.history[0]?.at ?? 0) > now
+        )
+          return;
+        p.quality = reconcileQuality(
+          p.quality,
+          evaluate(m, m.sources, m.review, now),
+          m,
+          m.sources,
+          now,
+        );
         const stale = m.byKind.filter((k) => k.stale).length;
         const failed = m.sources.filter(
           (s) => s.outcome === "Failed" || s.outcome === "Review" || (s.enabled && !s.connected),
@@ -324,6 +327,12 @@ export class CollectionService {
     if (checkDue) {
       const existing = await this.db.findMany("collectionStates", {}, { omit: ["payload"] });
       for (const s of existing) config.orgs.add(s.organizationId);
+      // Manual imports and setup monitors also need freshness checks without a feed grant.
+      const [pins, watches] = await Promise.all([
+        this.db.findMany("pinCodeMonitors", { enabled: true }),
+        this.db.findMany("growthKeywords", { active: true }),
+      ]);
+      for (const row of [...pins, ...watches]) config.orgs.add(row.organizationId);
       this.nextCheck = Date.now() + 15 * 60000;
     }
     for (const organizationId of config.orgs) {
