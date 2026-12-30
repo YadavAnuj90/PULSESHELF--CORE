@@ -106,11 +106,12 @@ const { NestFactory } = req("@nestjs/core");
             [activeOrganization.id]:{Blinkit:{shelf:{url:"https://partner.invalid/shelf",token:"test-token"}}}
           });
           const original=global.fetch;
-          global.fetch=(url,...args)=>String(url).startsWith("https://partner.invalid/shelf?")
+          // Use a real test mock so the outbound guard can identify the offline fixture.
+          require("node:test").mock.method(global, "fetch", (url,...args)=>String(url).startsWith("https://partner.invalid/shelf?")
             ?Promise.resolve(Response.json({platform:"Blinkit",priceObservations:[{
               platform:"Blinkit",city:"Delhi",pinCode:"110001",skuCode:"OATS",brandName:"Test Account",
               productTitle:"Classic Oats",packSizeValue:200,packSizeUnit:"g",mrpInr:50,sellingPriceInr:45,observedAt:at
-            }]})):original(url,...args);
+            }]})):original(url,...args));
           const press=name=>page.getByRole("button",{name,exact:true}).click();
           await page.goto(base+"/growth/collection");
           await page.getByText("Coverage settings",{exact:true}).click();
@@ -773,6 +774,7 @@ const { NestFactory } = req("@nestjs/core");
         console.log(errors, (await page.locator("body").innerText()).slice(-800));
         throw e;
       } finally {
+        if (process.argv.includes("--collection")) require("node:test").mock.restoreAll();
         await page.close();
       }
     } finally {

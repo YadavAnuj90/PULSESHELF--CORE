@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import mongoose, { type ClientSession, type Model } from "mongoose";
+import { IdReads } from "./id-reads";
 import { ENV } from "../config/env.config";
 import type { DatabaseSchema } from "./database.types";
 import {
@@ -269,6 +270,10 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   private mongoConnected = false;
   private transactionsSupported = true;
   private listenersAttached = false;
+  private readonly idReads = {
+    users: new IdReads(ids => this.findMany("users", { id: { $in: ids } })),
+    organizations: new IdReads(ids => this.findMany("organizations", { id: { $in: ids } })),
+  };
 
   isReady(): boolean {
     if (!this.mongoConnected) return true;
@@ -673,6 +678,16 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   ): Promise<DatabaseSchema[K][number] | null> {
     if (this.mongoConnected) {
       const session = this.txSession.getStore() ?? undefined;
+      // Only independent primary-key lookups may share a query. Transactions,
+      // snapshots and filters with additional constraints retain their own reads.
+      if (
+        !session && (collection === "users" || collection === "organizations") &&
+        Object.keys(filter).length === 1 && Object.hasOwn(filter, "id") &&
+        typeof filter.id === "string"
+      ) {
+        const reader = collection === "users" ? this.idReads.users : this.idReads.organizations;
+        return reader.get(filter.id) as Promise<DatabaseSchema[K][number] | null>;
+      }
       const doc = (await MODEL_MAP[collection]
         .findOne(filter, { _id: 0 })
         .session(session ?? null)

@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import {
   Body,
   Controller,
@@ -137,15 +138,16 @@ export class MarginsController {
         : (v / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     function heading(title: string) {
       doc.rect(0, 0, 842, 100).fill("#103b37");
+      drawPulseShelfLogo(doc, 42, 17, 88);
       doc
         .fillColor("#bdebdc")
         .fontSize(11)
         .text(
-          "PULSESHELF    /    MONTHLY MANAGEMENT    /    " +
+          "MONTHLY MANAGEMENT    /    " +
             d.month +
             "    /    INR    /    " +
             (d.review ? "REVIEWED" : "DRAFT"),
-          42,
+          140,
           25,
         );
       doc.font("Helvetica-Bold").fontSize(23).fillColor("white").text(title, 42, 48);

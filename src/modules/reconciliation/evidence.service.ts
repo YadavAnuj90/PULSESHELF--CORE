@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import { hours, open } from "../../common/finance";
 import { Injectable } from "@nestjs/common";
 import JSZip from "jszip";
@@ -64,11 +65,12 @@ export class EvidenceService {
 
       // Header Banner
       doc.rect(0, 0, doc.page.width, 92).fill("#0d1522");
+      drawPulseShelfLogo(doc, 48, 20, 88);
       doc
         .fillColor("#4ef0b0")
         .fontSize(10)
         .font("Helvetica-Bold")
-        .text("PULSESHELF COMMERCIAL DISPUTE DOSSIER", 48, 28);
+        .text("COMMERCIAL DISPUTE DOSSIER", 146, 28);
       doc
         .fillColor("#ffffff")
         .fontSize(18)

@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import PDFDocument from "pdfkit";
 import { randomUUID } from "node:crypto";
 import { safe } from "../../common/finance";
@@ -872,11 +873,12 @@ export async function buildManagedAdsClientPdf(
 
     // Executive header banner
     doc.rect(0, 0, doc.page.width, 92).fill("#062119");
+    drawPulseShelfLogo(doc, 44, 16, 88);
     doc
       .fillColor("#10B981")
       .font("Helvetica-Bold")
       .fontSize(9)
-      .text("PULSESHELF · MANAGED QUICK-COMMERCE AD PERFORMANCE STATEMENT", 44, 24);
+      .text("MANAGED QUICK-COMMERCE AD PERFORMANCE STATEMENT", 142, 24);
     doc
       .fillColor("#FFFFFF")
       .font("Helvetica-Bold")

@@ -4,6 +4,7 @@
   "sourceRoot": "src",
   "compilerOptions": {
     "deleteOutDir": true,
+    "assets": ["common/brand/*.png"],
     "builder": "tsc"
   }
 }

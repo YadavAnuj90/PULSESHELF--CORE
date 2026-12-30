@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import { storeKey, storeReport } from "./store-intelligence";
 import { safeFetch } from "../../common/utils/ssrf-guard.util";
 import { toSafeCsvRow } from "../../common/utils/csv-sanitize.util";
@@ -661,11 +662,12 @@ export class SimulatorService {
       doc.on("error", reject);
 
       doc.rect(0, 0, doc.page.width, 86).fill("#07121e");
+      drawPulseShelfLogo(doc, 44, 16, 88);
       doc
         .fillColor("#4ef0b0")
         .fontSize(10)
         .font("Helvetica-Bold")
-        .text("PULSESHELF · PRE-DISPATCH ADVICE & ASN MANIFEST", 44, 24);
+        .text("PRE-DISPATCH ADVICE & ASN MANIFEST", 142, 24);
       doc
         .fillColor("#ffffff")
         .fontSize(17)

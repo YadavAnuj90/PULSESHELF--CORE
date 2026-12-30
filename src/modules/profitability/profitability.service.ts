@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import {confirmed} from "./market";
 import { report, open, hours, view, sumInr, contribution, paisa } from "../../common/finance";
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
@@ -191,11 +192,12 @@ export class ProfitabilityService {
 
       // Executive Navy Header
       doc.rect(0, 0, doc.page.width, 88).fill("#0B1F4B");
+      drawPulseShelfLogo(doc, 42, 14, 88);
       doc
         .fillColor("#34D399")
         .font("Helvetica-Bold")
         .fontSize(9.5)
-        .text("PULSESHELF · EXECUTIVE CFO & BOARD P&L PACK", 42, 22);
+        .text("EXECUTIVE CFO & BOARD P&L PACK", 140, 22);
       doc
         .fillColor("#FFFFFF")
         .fontSize(17)

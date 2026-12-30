@@ -1,3 +1,4 @@
+import { drawPulseShelfLogo } from "../../common/brand/logo";
 import PDFDocument from "pdfkit";
 import { sha256Hex } from "../../common/utils/crypto.util";
 import type {
@@ -268,47 +269,6 @@ function drawHeaderGrid(doc: PDFKit.PDFDocument, pageW: number, height: number, 
   doc.restore();
 }
 
-function drawPulseShelfMark(
-  doc: PDFKit.PDFDocument,
-  x: number,
-  y: number,
-  accentHex = "#10B981",
-) {
-  // Vector rounded emblem with crisp pulse waveform
-  doc.save();
-  doc.roundedRect(x, y, 30, 30, 7).fill(accentHex);
-  doc.roundedRect(x + 2, y + 2, 26, 26, 5).strokeColor("#FFFFFF").strokeOpacity(0.28).lineWidth(0.8).stroke();
-  doc
-    .strokeColor("#FFFFFF")
-    .strokeOpacity(1)
-    .lineWidth(2.1)
-    .lineCap("round")
-    .lineJoin("round")
-    .moveTo(x + 6, y + 15.5)
-    .lineTo(x + 10.5, y + 15.5)
-    .lineTo(x + 13, y + 9.5)
-    .lineTo(x + 16.5, y + 21)
-    .lineTo(x + 19.5, y + 13)
-    .lineTo(x + 21.5, y + 15.5)
-    .lineTo(x + 24, y + 15.5)
-    .stroke();
-  doc.restore();
-
-  doc
-    .fillColor("#FFFFFF")
-    .font("Helvetica-Bold")
-    .fontSize(14.5)
-    .text("PULSESHELF", x + 39, y + 2, { lineBreak: false });
-  doc
-    .fillColor("#94A3B8")
-    .font("Helvetica")
-    .fontSize(6.5)
-    .text("QUICK-COMMERCE FINANCIAL OS", x + 39, y + 19, {
-      characterSpacing: 0.9,
-      lineBreak: false,
-    });
-}
-
 function drawTestWatermark(doc: PDFKit.PDFDocument, pageW: number, pageH: number) {
   doc.save();
   doc.rotate(-30, { origin: [pageW / 2, pageH / 2] });
@@ -503,7 +463,7 @@ export async function renderTaxInvoicePdf(params: InvoicePdfParams): Promise<Buf
       drawTestWatermark(doc, pageW, pageH);
     }
 
-    drawPulseShelfMark(doc, contentX, 24, "#10B981");
+    drawPulseShelfLogo(doc, contentX, 13, 174);
     doc
       .roundedRect(contentX, 68, 178, 17, 3)
       .fillAndStroke("#112233", "#1E3A34");
@@ -990,7 +950,7 @@ export async function renderCreditNotePdf(params: InvoicePdfParams): Promise<Buf
       drawTestWatermark(doc, pageW, pageH);
     }
 
-    drawPulseShelfMark(doc, contentX, 24, "#F59E0B");
+    drawPulseShelfLogo(doc, contentX, 13, 174);
     doc.roundedRect(contentX, 68, 200, 17, 3).fillAndStroke("#261E0D", "#78350F");
     doc
       .fillColor("#FCD34D")

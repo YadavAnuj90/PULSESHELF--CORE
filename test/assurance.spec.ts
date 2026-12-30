@@ -1,15 +1,18 @@
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Test } from "@nestjs/testing";
 import type { INestApplication } from "@nestjs/common";
 import request from "supertest";
 const root = mkdtempSync(join(tmpdir(), "ps-core-"));
+// The scheduler scans all organizations. Keep unrelated suites' records out of this run.
+const replica = process.env.PS_TEST_REPLICA ? new URL(process.env.PS_TEST_REPLICA) : null;
+if (replica) replica.pathname = "/" + basename(root);
 Object.assign(process.env, {
   INBOUND_WEBHOOK_SECRET: "ps-test-key",
   DB_DRIVER: process.env.PS_TEST_REPLICA ? "mongodb" : "json",
-  MONGODB_URI: process.env.PS_TEST_REPLICA || "",
+  MONGODB_URI: replica?.href ?? "",
   DATA_FILE: join(root, "db.json"),
   LOCAL_STORAGE_DIR: join(root, "files"),
   QUEUE_DRIVER: "memory",
@@ -202,9 +205,13 @@ describe("Financial assurance", () => {
     await expect(svc.review(reviewer, run.id, run.output.fingerprint, "again")).rejects.toThrow();
     await svc.tick();
     await svc.tick();
-    expect(
-      await db.findMany("financialChecks", { organizationId: org, requestedBy: "scheduler" }),
-    ).toHaveLength(1);
+    const scheduled = await db.findMany("financialChecks", {
+      organizationId: org,
+      requestedBy: "scheduler",
+    });
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].status).toBe("Clear");
+    expect(await db.count("financialChecks", { status: "Failed" })).toBe(0);
     await db.updateOne("reconciliations", { id: "QA02", organizationId: org }, { amountInr: 888 });
     const bad = (await post("enterprise/checks").send({}).expect(201)).body[0];
     expect(bad.status).toBe("Investigate");
